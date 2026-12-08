@@ -20,7 +20,7 @@ jobs:
           python-version: "3.11"
 
       - name: Fonts
-        run: sudo apt-get update && sudo apt-get install -y fonts-noto-core libraqm0
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-core libraqm0
 
       - name: Install
         run: pip install -r requirements.txt
