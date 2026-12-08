@@ -127,7 +127,13 @@ def caption(img, text):
 
 # ---------- 4. Voice + video (ffmpeg) ----------
 async def tts(text, path):
-    await edge_tts.Communicate(text, VOICE).save(path)
+    try:
+        await edge_tts.Communicate(text, VOICE).save(path)
+    except Exception as e:
+        print("edge-tts failed, using gTTS:", e)
+        from gtts import gTTS
+        lang = {"hindi": "hi", "gujarati": "gu"}.get(LANGUAGE.lower(), "en")
+        gTTS(text=text, lang=lang).save(path)
 
 
 def duration(path):
