@@ -12,7 +12,7 @@ WORK = "work"
 os.makedirs(WORK, exist_ok=True)
 
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 LANGUAGE = os.environ.get("LANGUAGE", "Hindi")
 VOICE = os.environ.get("VOICE", "hi-IN-MadhurNeural")
 PRIVACY = os.environ.get("PRIVACY", "private")
