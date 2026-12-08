@@ -97,20 +97,62 @@ def fallback_image(seed):
     return img
 
 
+_last_good = None
+
+
+def _is_real(img):
+    """Reject blank / uniform images."""
+    return float(np.asarray(img.resize((64, 64)).convert("L")).std()) > 12
+
+
+def _hf_flux(prompt, seed):
+    from gradio_client import Client
+    try:
+        c = Client("black-forest-labs/FLUX.1-schnell", token=HF_TOKEN)
+    except TypeError:
+        c = Client("black-forest-labs/FLUX.1-schnell", hf_token=HF_TOKEN)
+    res = c.predict(prompt, seed, False, 768, 1344, 4, api_name="/infer")
+    path = res[0] if isinstance(res, (list, tuple)) else res
+    if isinstance(path, dict):
+        path = path.get("path") or path.get("url")
+    return cover(Image.open(path), W, H)
+
+
 def make_image(prompt, seed):
+    """Never returns a blank screen: 3 free sources, then reuses a previous scene's picture."""
+    global _last_good
     full = STYLE + ", cinematic lighting, highly detailed, vertical, " + prompt
-    url = ("https://image.pollinations.ai/prompt/" + urllib.parse.quote(full)
-           + f"?width={W}&height={H}&nologo=true&seed={seed}")
-    for _ in range(3):
+    models = ["flux", "turbo", "flux", "turbo", "flux"]
+    for k, model in enumerate(models):
         try:
+            url = ("https://image.pollinations.ai/prompt/" + urllib.parse.quote(full)
+                   + f"?width={W}&height={H}&nologo=true&model={model}&seed={seed + k * 17}")
             r = requests.get(url, timeout=180)
             if r.status_code == 200 and r.headers.get("content-type", "").startswith("image"):
                 tmp = os.path.join(WORK, "tmp.img")
                 open(tmp, "wb").write(r.content)
-                return cover(Image.open(tmp), W, H)
-        except Exception:
-            pass
-        time.sleep(10)
+                img = cover(Image.open(tmp), W, H)
+                if _is_real(img):
+                    _last_good = img
+                    return img
+        except Exception as e:
+            print("image try failed:", str(e)[:120])
+        time.sleep(15 + 10 * k)   # free site allows few requests, wait and retry
+    try:
+        img = _hf_flux(full[:500], seed)
+        if _is_real(img):
+            print("image from HF FLUX")
+            _last_good = img
+            return img
+    except Exception as e:
+        print("HF image failed:", str(e)[:150])
+    if _last_good is not None:   # reuse previous picture, different crop, instead of an empty screen
+        print("reusing previous image")
+        z = 1.35
+        cw, ch = int(W / z), int(H / z)
+        x0 = (seed * 53) % max(1, W - cw)
+        y0 = (seed * 31) % max(1, H - ch)
+        return _last_good.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.LANCZOS)
     return fallback_image(seed)
 
 
@@ -475,9 +517,9 @@ def make_clip(img, aud_path, out_path, narration, idx, hook_text, ai_clip=None, 
             if last is not None:
                 fr = Image.frombytes("RGB", (W, H), last)
         if fr is None:  # fallback: zoom + talking pulse on the still image
-            z = 1.0 + 0.10 * p + 0.035 * a
+            z = 1.0 + 0.16 * p + 0.04 * a
             vw, vh = W / z, H / z
-            cx = BW / 2 + pan_dir * 60 * (p - 0.5) + 10 * math.sin(t * 2.3) * a
+            cx = BW / 2 + pan_dir * 100 * (p - 0.5) + 10 * math.sin(t * 2.3) * a
             cy = BH / 2 - 26 * a + 8 * math.sin(t * 1.7)
             if shake:
                 cx += rnd.uniform(-9, 9)
@@ -533,6 +575,8 @@ def build_video(scenes, seed0, hook_text, cta_text=""):
     clips, first_clean, durs = [], None, []
     for i, sc in enumerate(scenes):
         print(f"Scene {i + 1}/{len(scenes)}")
+        if i:
+            time.sleep(10)
         img = make_image(sc["image_prompt"], seed0 + i)
         if i == 0:
             first_clean = img
