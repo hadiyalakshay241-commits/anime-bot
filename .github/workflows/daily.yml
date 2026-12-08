@@ -11,7 +11,7 @@ permissions:
 jobs:
   make:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -19,11 +19,14 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Fonts
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-core libraqm0
+      - name: Tools and fonts
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg espeak-ng fonts-noto-core libraqm0
 
       - name: Install
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install kokoro soundfile
 
       - name: Make and upload video
         env:
@@ -32,7 +35,8 @@ jobs:
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           LANGUAGE: "Hindi"
-          VOICE: "hi-IN-MadhurNeural"
+          VOICE: "hi-IN-SwaraNeural"
+          KOKORO_VOICE: "hf_alpha"
           PRIVACY: "private"
         run: python main.py
 
