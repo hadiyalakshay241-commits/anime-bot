@@ -33,13 +33,16 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 LANGUAGE = os.environ.get("LANGUAGE", "Hindi")
 VOICE = os.environ.get("VOICE", "hi-IN-SwaraNeural")
 
+# Anime વગર — realistic drama, mystery, emotional & suspense story series
 NICHE = os.environ.get(
-    "NICHE", "original funny, emotional, mysterious 3D cartoon adventure"
+    "NICHE",
+    "realistic dramatic story series with strong hook, emotional tension, suspense, and unexpected twist",
 )
 STYLE = os.environ.get(
     "STYLE",
-    "high quality cinematic 3D cartoon animation, expressive characters, "
-    "detailed environment, vibrant colors, realistic cinematic lighting",
+    "ultra-detailed realistic cinematic film look, natural human skin and fabric textures, "
+    "authentic lighting, real-world environment, sharp focus, vertical 9:16, "
+    "strictly no anime, no manga, no cartoon, no illustration",
 )
 
 HF_I2V_SPACES = [
@@ -163,7 +166,7 @@ def require_configuration():
 
 
 # ============================================================
-# GEMINI STORY GENERATION
+# GEMINI STORY GENERATION (REALISTIC NON-ANIME STORIES)
 # ============================================================
 
 def gemini_models():
@@ -260,30 +263,40 @@ JSON_SHAPE = """{{
 }}"""
 
 
+def _past_story_titles():
+    archive = load_json(STORY_ARCHIVE_FILE, [])
+    if not isinstance(archive, list):
+        return []
+    titles = [str(item.get("story_title", "")).strip() for item in archive if item.get("story_title")]
+    return titles[-12:]
+
+
 def generate_first_part():
+    past_titles = _past_story_titles()
+    avoid_clause = (
+        f"Do NOT reuse or repeat these past story titles/plots: {', '.join(past_titles)}."
+        if past_titles
+        else ""
+    )
     prompt = f"""
-Create Part 1 of an original animated short-film story series.
+Create Part 1 of a fresh, realistic short-film story series (NO anime, NO cartoon, NO fantasy/manga tropes).
 
 Genre: {NICHE}
 Narration language: {LANGUAGE}
 Visual style: {STYLE}
+{avoid_clause}
 
-The complete story MUST span multiple parts ({MIN_PARTS_PER_STORY} to {MAX_PARTS_PER_STORY} parts).
-Part 1 MUST NEVER finish the full story—always set is_final=false and end on a strong cliffhanger.
-Each part has exactly 2 scenes. Each scene narration is ONE short sentence (max 12 words).
+Invent brand-new realistic characters, real-world settings, and an engaging plot
+with a strong opening hook, human emotion/tension, and a cliffhanger at the end of Part 1.
+The full story MUST span {MIN_PARTS_PER_STORY} to {MAX_PARTS_PER_STORY} parts.
+Part 1 MUST set is_final=false.
+Each part has 2 scenes. Each scene narration is ONE short, natural sentence (max 12 words).
 
-Create a consistent character bible (appearance, face, hair or fur, body shape,
-clothing, colors, accessories) and keep every character identical in all parts.
-Start with an immediate visual hook.
-Each scene has clear physical movement (walking, running, jumping, reacting, or speaking).
-
-image_prompt: English, vertical 9:16, detailed, describe the main character's exact look,
-medium shot with the face clearly visible, clear body/limbs when walking or running,
-no text/logos.
-motion_prompt: English, explicitly describe character body movement (walking, running,
-arm/leg motion, facial expression, mouth speaking) plus dynamic camera movement and
-environment motion.
-title: curiosity-driven, under 55 characters (include Part 1). hook_text: at most 5 words in {LANGUAGE}.
+image_prompt: English, vertical 9:16, realistic live-action cinematic scene, describe real
+people's age, clothing, facial expression, body action, and real environment, no text/logos, no anime.
+motion_prompt: English, realistic physical human movement (walking, turning, reaching, talking,
+reacting) plus realistic camera movement and natural environment motion.
+title: engaging title under 55 characters (include Part 1). hook_text: at most 5 words in {LANGUAGE}.
 
 Return ONLY JSON:
 {JSON_SHAPE.format(title='""', is_final_str="false")}
@@ -296,30 +309,29 @@ def generate_next_part(state):
     must_end = next_no >= MAX_PARTS_PER_STORY
     can_end = next_no >= MIN_PARTS_PER_STORY
     ending_rule = (
-        "This is the FINAL part of the story. Resolve the central plot completely and set is_final=true."
+        "This is the FINAL part. Resolve the story completely with a realistic, satisfying ending; set is_final=true."
         if must_end
         else (
-            "You may set is_final=true ONLY if the central story arc resolves satisfyingly here; otherwise set is_final=false and end on a cliffhanger."
+            "Set is_final=true ONLY if the central story resolves satisfyingly here; otherwise set is_final=false."
             if can_end
-            else "The story is still unfolding. Set is_final=false and end on a cliffhanger for the next part."
+            else "Continue the exact same story directly and set is_final=false with a strong cliffhanger."
         )
     )
     prompt = f"""
-Continue the SAME story. Do not start a new story.
+Continue the EXACT SAME realistic story. Do not start a new story and do NOT use anime/cartoon style.
 
 Story title: {state['story_title']}
 Character bible: {state['story_bible']}
 Overall story arc: {state['story_arc']}
 Previous recap: {state['last_recap']}
-Current part number: {next_no} (planned story length: {MIN_PARTS_PER_STORY}-{MAX_PARTS_PER_STORY} parts)
+Current part number: {next_no}
 
-Create ONLY Part {next_no} with exactly 2 scenes, continuing directly from the previous event.
-Each scene narration is ONE short sentence (max 12 words), in {LANGUAGE}.
-Keep character faces, clothing, colors and style identical.
-Include clear physical action (walking, running, reacting, or speaking expressively).
+Create ONLY Part {next_no} with 2 scenes continuing directly from the previous part.
+Each scene narration is ONE short sentence (max 12 words) in {LANGUAGE}.
+Keep characters' real appearance, outfits, emotions, and realistic visual style consistent.
 {ending_rule}
 image_prompt and motion_prompt are English. Visual style: {STYLE}
-title: curiosity-driven, under 55 characters (include Part {next_no}).
+title: engaging title under 55 characters (include Part {next_no}).
 hook_text: at most 5 words in {LANGUAGE}.
 
 Return ONLY JSON:
@@ -353,7 +365,6 @@ def get_or_create_part():
         save_story_state(state)
         return state, data
 
-    # Previous story finished completely on an earlier run -> archive it and start a brand new story
     if state.get("completed", False):
         print("Previous story completed. Archiving full story before starting a new story...")
         archive_completed_story(state)
@@ -362,7 +373,6 @@ def get_or_create_part():
         save_story_state(state)
         return state, data
 
-    # Current story is still in progress -> continue with pending or next part
     if state.get("pending_part"):
         validated = validate_part(state["pending_part"], int(state.get("next_part", 1)))
         state["pending_part"] = validated
@@ -403,9 +413,9 @@ def gradient_image(output_path, seed):
 
 def generate_image(prompt, output_path, seed):
     full_prompt = (
-        f"{STYLE}. {prompt}. Single cinematic frame, vertical 9:16, "
-        "consistent character design, detailed environment, "
-        "no text, no logo, no watermark."
+        f"{STYLE}. {prompt}. Single realistic photograph/film frame, vertical 9:16, "
+        "consistent real person appearance and clothing, natural lighting, "
+        "no text, no logo, no watermark, no anime, no cartoon."
     )
     for attempt in range(4):
         model = "flux" if attempt % 2 == 0 else "turbo"
@@ -457,14 +467,14 @@ def make_scene_image(prompt, index, seed):
 def enrich_motion_prompt(motion_prompt, scene):
     base = str(motion_prompt or "").strip()
     narration = str(scene.get("narration", "")).lower()
-    action_hint = "expressive character walking, swinging arms and legs naturally, animated facial expression"
+    action_hint = "realistic person moving naturally with subtle body sway, arm movement, and genuine facial expression"
     if any(w in narration for w in ("run", "fast", "escape", "chase", "bhag", "daud", "દોડ", "ભાગ")):
-        action_hint = "character running fast with energetic stride, dynamic limbs, wind in hair/clothes"
+        action_hint = "person running briskly with natural stride, swinging arms, and realistic movement"
     elif any(w in narration for w in ("walk", "step", "move", "chal", "ચાલ", "પગલાં")):
-        action_hint = "character walking forward steadily with natural body sway and expressive face"
+        action_hint = "person walking forward naturally with realistic footsteps and posture"
 
-    talk_hint = ", mouth moving and speaking expressively in sync with dialogue" if scene.get("is_speaking", True) else ""
-    cam_hint = ", smooth cinematic tracking camera, fluid 3D animation, no static freeze"
+    talk_hint = ", natural lip movement and realistic speaking expression" if scene.get("is_speaking", True) else ""
+    cam_hint = ", smooth cinematic camera tracking, realistic motion, no static freeze, no anime"
     if action_hint.split(",")[0].lower() not in base.lower():
         return f"{base}, {action_hint}{talk_hint}{cam_hint}".strip(", ")
     return f"{base}{talk_hint}{cam_hint}".strip(", ")
@@ -533,7 +543,7 @@ def _build_i2v_args(info, image_path, prompt):
         default = p.get("parameter_default")
         has_default = bool(p.get("parameter_has_default")) or (default is not None)
         if "negative" in name:
-            args.append("blur, flicker, frozen pose, distorted face, extra limbs, watermark, text")
+            args.append("blur, flicker, frozen pose, distorted face, extra limbs, watermark, text, anime, cartoon")
         elif any(k in name for k in ("image", "img", "frame")) and not used_img:
             args.append(handle_file(str(image_path)))
             used_img = True
@@ -702,10 +712,10 @@ def still_to_video(image_path, output_path, duration, index=0):
 
 
 def multi_pose_to_video(base_image_path, scene, index, seed, output_path, duration):
-    """Alternative option when AI video spaces fail: multi-pose/action frames + smooth motion."""
+    """Alternative option when AI video spaces fail: realistic action frames + motion."""
     pose_prompts = [
-        f"{scene['image_prompt']}, mid-stride walking/running action, expressive face, dynamic angle",
-        f"{scene['image_prompt']}, expressive speaking/reacting pose, mouth open talking, lively motion",
+        f"{scene['image_prompt']}, realistic mid-action movement, natural body posture, candid cinematic shot",
+        f"{scene['image_prompt']}, realistic expressive reaction and speaking moment, natural lighting",
     ]
     pose_imgs = [str(base_image_path)]
     for idx, pprompt in enumerate(pose_prompts, start=2):
@@ -815,16 +825,16 @@ def wrap_lines(draw, text, font, max_w):
 def make_caption_image(text, output_path):
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    font = get_font(64)
+    font = get_font(62)
     lines = wrap_lines(draw, text, font, W - 120)
-    y = int(H * 0.74)
-    for line in lines[:4]:
+    y = int(H * 0.75)
+    for line in lines[:3]:
         w = draw.textbbox((0, 0), line, font=font)[2]
         draw.text(
             ((W - w) // 2, y), line, font=font, fill="white",
             stroke_width=6, stroke_fill="black",
         )
-        y += 86
+        y += 84
     img.save(output_path)
     return str(output_path)
 
@@ -835,4 +845,340 @@ def add_caption(video_path, text, output_path, index):
     run_cmd([
         "ffmpeg", "-y", "-i", str(video_path), "-i", str(cap),
         "-filter_complex", "[0:v][1:v]overlay=0:0",
-        "-c:v", "libx264", "-
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+        "-c:a", "copy", "-pix_fmt", "yuv420p", str(output_path),
+    ], timeout=180)
+    if not validate_media(output_path):
+        raise RuntimeError("Captioned clip is invalid.")
+    return str(output_path)
+
+
+def make_end_cta_image(part_no, is_final, output_path):
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    box_top, box_bot = int(H * 0.56), int(H * 0.71)
+    draw.rounded_rectangle(
+        [(60, box_top), (W - 60, box_bot)],
+        radius=36,
+        fill=(15, 15, 25, 220),
+        outline=(255, 215, 0, 255),
+        width=5,
+    )
+
+    if is_final:
+        line1 = "Story Complete! 🎉"
+        line2 = "Comment your thoughts below!"
+    else:
+        next_part = int(part_no) + 1
+        line1 = f"Comment 'Part {next_part}' for Part {next_part}!"
+        line2 = "Next part drops tomorrow 👇"
+
+    f1 = get_font(56)
+    f2 = get_font(46)
+    l1_lines = wrap_lines(draw, line1, f1, W - 160)
+    l2_lines = wrap_lines(draw, line2, f2, W - 160)
+
+    y = box_top + 24
+    for ln in l1_lines[:2]:
+        tw = draw.textbbox((0, 0), ln, font=f1)[2]
+        draw.text(
+            ((W - tw) // 2, y), ln, font=f1, fill=(255, 225, 0),
+            stroke_width=5, stroke_fill="black",
+        )
+        y += 66
+    for ln in l2_lines[:2]:
+        tw = draw.textbbox((0, 0), ln, font=f2)[2]
+        draw.text(
+            ((W - tw) // 2, y), ln, font=f2, fill="white",
+            stroke_width=4, stroke_fill="black",
+        )
+        y += 56
+
+    img.save(output_path)
+    return str(output_path)
+
+
+def add_ending_cta(video_path, part_no, is_final, output_path):
+    total_dur = get_duration(video_path)
+    cta_dur = min(2.5, max(1.0, total_dur * 0.2))
+    start_t = max(0.0, total_dur - cta_dur)
+    cta_png = WORK / "end_cta.png"
+    make_end_cta_image(part_no, is_final, cta_png)
+
+    run_cmd([
+        "ffmpeg", "-y", "-i", str(video_path), "-i", str(cta_png),
+        "-filter_complex", f"[0:v][1:v]overlay=0:0:enable='gte(t,{start_t:.2f})'[v]",
+        "-map", "[v]", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+        "-c:a", "copy", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        str(output_path),
+    ], timeout=240)
+    if not validate_media(output_path):
+        raise RuntimeError("CTA video is invalid.")
+    return str(output_path)
+
+
+def concatenate_videos(video_paths, output_path):
+    lst = WORK / "concat_list.txt"
+    with open(lst, "w", encoding="utf-8") as f:
+        for p in video_paths:
+            f.write("file '" + str(Path(p).resolve()).replace("'", "'\\''") + "'\n")
+    run_cmd([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(output_path),
+    ], timeout=240)
+    if not validate_media(output_path):
+        raise RuntimeError("Final concatenated video is invalid.")
+    return str(output_path)
+
+
+def add_background_music(video_path, output_path):
+    if not Path(MUSIC_FILE).exists():
+        shutil.copyfile(video_path, output_path)
+        return str(output_path)
+    run_cmd([
+        "ffmpeg", "-y", "-i", str(video_path), "-stream_loop", "-1", "-i", MUSIC_FILE,
+        "-filter_complex",
+        "[1:a]volume=0.10[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
+        "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-shortest",
+        "-movflags", "+faststart", str(output_path),
+    ], timeout=240)
+    if not validate_media(output_path):
+        raise RuntimeError("Music-mixed video is invalid.")
+    return str(output_path)
+
+
+# ============================================================
+# THUMBNAIL
+# ============================================================
+
+def make_thumbnail(image_path, text):
+    img = Image.open(image_path).convert("RGB")
+    cw, ch = img.size
+    crop_h = int(cw * 9 / 16)
+    top = max(0, (ch - crop_h) // 2 - 80)
+    bg = img.crop((0, top, cw, top + crop_h)).resize((1280, 720))
+    draw = ImageDraw.Draw(bg)
+    font = get_font(100)
+    lines = wrap_lines(draw, text, font, 1160)
+    y = 360 - 60 * len(lines[:2])
+    for line in lines[:2]:
+        w = draw.textbbox((0, 0), line, font=font)[2]
+        draw.text(
+            ((1280 - w) // 2, y), line, font=font, fill=(255, 225, 0),
+            stroke_width=8, stroke_fill="black",
+        )
+        y += 125
+    out = WORK / "thumbnail.jpg"
+    bg.save(out, quality=92)
+    return str(out)
+
+
+# ============================================================
+# YOUTUBE
+# ============================================================
+
+def youtube_service():
+    scopes = ["https://www.googleapis.com/auth/youtube.upload"]
+    if os.environ.get("YT_REFRESH_TOKEN"):
+        creds = Credentials(
+            None,
+            refresh_token=os.environ["YT_REFRESH_TOKEN"],
+            token_uri="https://oauth2.googleapis.com/token",
+            client_id=os.environ["YT_CLIENT_ID"],
+            client_secret=os.environ["YT_CLIENT_SECRET"],
+            scopes=scopes,
+        )
+        creds.refresh(Request())
+    else:
+        token_file = os.environ.get("YOUTUBE_TOKEN_FILE", "token.json")
+        if not Path(token_file).exists():
+            raise RuntimeError(
+                "No YouTube login: set YT_REFRESH_TOKEN, YT_CLIENT_ID, "
+                "YT_CLIENT_SECRET secrets (or provide token.json)."
+            )
+        creds = Credentials.from_authorized_user_file(token_file, scopes)
+        if creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+    if not creds.valid:
+        raise RuntimeError("YouTube OAuth token is invalid or expired.")
+    return build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+
+def upload_youtube(video_path, thumbnail_path, data, state):
+    youtube = youtube_service()
+    part_no = int(data["part_no"])
+    is_final = bool(data.get("is_final", False))
+    base_title = str(data.get("title") or state["story_title"]).strip()
+    if f"part {part_no}" not in base_title.lower():
+        base_title = f"{base_title} - Part {part_no}"
+    title = base_title[:90]
+    if "#shorts" not in title.lower():
+        title += " #Shorts"
+
+    cta_line = (
+        "\n\n🎉 Story ends here! Comment what you loved most & Subscribe!"
+        if is_final
+        else f"\n\n👇 Comment 'Part {part_no + 1}' for Part {part_no + 1}! Next part coming soon!"
+    )
+    description = (
+        str(data.get("description", ""))
+        + f"\n\nStory: {state['story_title']}\nPart {part_no}"
+        + cta_line
+        + "\n\n#Shorts #story #drama #AIgenerated #Part" + str(part_no)
+    )
+    tags = data.get("tags", [])
+    if not isinstance(tags, list):
+        tags = []
+    body = {
+        "snippet": {
+            "title": title,
+            "description": description[:4900],
+            "tags": [str(t)[:100] for t in tags[:15]],
+            "categoryId": "24",
+        },
+        "status": {
+            "privacyStatus": PRIVACY,
+            "selfDeclaredMadeForKids": MADE_FOR_KIDS,
+            "containsSyntheticMedia": True,
+        },
+    }
+    media = MediaFileUpload(str(video_path), mimetype="video/mp4", resumable=True)
+    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    response = None
+    while response is None:
+        status, response = request.next_chunk()
+        if status:
+            print("YouTube upload:", int(status.progress() * 100), "%")
+    video_id = response["id"]
+    print("Uploaded:", f"https://youtu.be/{video_id}")
+    try:
+        youtube.thumbnails().set(
+            videoId=video_id,
+            media_body=MediaFileUpload(str(thumbnail_path), mimetype="image/jpeg"),
+        ).execute()
+    except Exception as exc:
+        print("Thumbnail skipped:", exc)
+    return video_id
+
+
+# ============================================================
+# BUILD VIDEO
+# ============================================================
+
+def build_scene(scene, index, part_no):
+    seed = (part_no * 101 + index * 7 + int(time.time()) % 1000)
+    image_path = make_scene_image(scene["image_prompt"], index, seed)
+
+    voice_path = WORK / f"scene_{index + 1}.mp3"
+    generate_voice(scene["narration"], voice_path)
+    raw_dur = get_duration(voice_path) + 0.5
+    dur = max(3.0, min(22.0, raw_dur))
+
+    video_path = WORK / f"scene_{index + 1}_video.mp4"
+    rich_motion = enrich_motion_prompt(scene["motion_prompt"], scene)
+    done = False
+
+    try:
+        raw = WORK / f"scene_{index + 1}_raw.mp4"
+        generate_ai_video(image_path, rich_motion, raw)
+        normalize_video(raw, video_path, dur)
+        print(f"Scene {index + 1}: Real AI I2V animation OK")
+        done = True
+    except Exception as exc:
+        print(f"Scene {index + 1}: All AI I2V spaces failed, trying alternative option:", str(exc)[:200])
+
+    if not done:
+        multi_pose_to_video(image_path, scene, index, seed, video_path, dur)
+
+    if scene.get("is_speaking", True):
+        talk_raw = WORK / f"scene_{index + 1}_talk_raw.mp4"
+        talked = generate_lip_sync_video(video_path, voice_path, talk_raw)
+        if talked:
+            try:
+                normalize_video(talked, video_path, dur)
+                print(f"Scene {index + 1}: Lip-sync talking OK")
+            except Exception as exc:
+                print(f"Scene {index + 1}: Lip-sync normalize skipped:", str(exc)[:160])
+
+    audio_path = WORK / f"scene_{index + 1}_audio.mp4"
+    add_audio_to_clip(video_path, voice_path, audio_path, dur)
+    final_path = WORK / f"scene_{index + 1}_final.mp4"
+    add_caption(audio_path, scene["narration"], final_path, index)
+    return str(final_path), str(image_path)
+
+
+def create_final_video(data):
+    clips, first_image = [], None
+    for index, scene in enumerate(data["scenes"]):
+        print(f"Scene {index + 1}/{len(data['scenes'])}")
+        clip, image = build_scene(scene, index, int(data["part_no"]))
+        clips.append(clip)
+        if first_image is None:
+            first_image = image
+    combined = WORK / "combined.mp4"
+    concatenate_videos(clips, combined)
+
+    with_cta = WORK / "combined_with_cta.mp4"
+    add_ending_cta(combined, int(data["part_no"]), bool(data.get("is_final", False)), with_cta)
+
+    with_music = WORK / "final_with_music.mp4"
+    add_background_music(with_cta, with_music)
+
+    final_path = WORK / f"story_part_{data['part_no']}.mp4"
+    shutil.copyfile(with_music, final_path)
+    if not validate_media(final_path):
+        raise RuntimeError("Final video failed validation.")
+    duration = get_duration(final_path)
+    print(f"Final video duration: {duration:.1f} seconds")
+    if duration > 60:
+        raise RuntimeError("Video exceeds the 60-second Shorts limit.")
+    return str(final_path), first_image
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+    require_configuration()
+    print("=" * 55)
+    print("DAILY AI STORY SHORTS")
+    print("=" * 55)
+    state, data = get_or_create_part()
+    print("Story:", state["story_title"])
+    print("Part:", data["part_no"])
+    print("Final part:", data["is_final"])
+    video_path, first_image = create_final_video(data)
+    thumbnail_path = make_thumbnail(first_image, data.get("hook_text") or state["story_title"])
+    video_id = upload_youtube(video_path, thumbnail_path, data, state)
+
+    state.setdefault("uploaded_parts", []).append({
+        "part_no": data["part_no"],
+        "video_id": video_id,
+        "url": f"https://youtu.be/{video_id}",
+    })
+    state["last_recap"] = data.get("recap", "")
+    state["next_part"] = int(data["part_no"]) + 1
+    state["completed"] = bool(data["is_final"])
+    state["pending_part"] = None
+    save_story_state(state)
+    print("UPLOAD SUCCESS:", f"https://youtu.be/{video_id}")
+
+
+if __name__ == "__main__":
+    last_error = None
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            main()
+            break
+        except Exception as exc:
+            last_error = exc
+            print(f"Run attempt {attempt}/{MAX_RETRIES} failed: {exc}")
+            if attempt < MAX_RETRIES:
+                print("Retrying in", RETRY_WAIT_SECONDS, "seconds.")
+                time.sleep(RETRY_WAIT_SECONDS)
+    else:
+        raise SystemExit("All attempts failed: " + str(last_error))
