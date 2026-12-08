@@ -46,7 +46,11 @@ HF_I2V_SPACES = [
     x.strip()
     for x in os.environ.get(
         "HF_I2V_SPACES",
-        "Lightricks/ltx-video-distilled,Wan-AI/Wan2.1-I2V-14B-480P,tencent/HunyuanVideo-I2V",
+        "Lightricks/ltx-video-distilled,"
+        "Wan-AI/Wan2.1-I2V-14B-480P,"
+        "tencent/HunyuanVideo-I2V,"
+        "THUDM/CogVideoX-5B-Space,"
+        "guoyww/AnimateDiff",
     ).split(",")
     if x.strip()
 ]
@@ -54,14 +58,14 @@ HF_TALK_SPACES = [
     x.strip()
     for x in os.environ.get(
         "HF_TALK_SPACES",
-        "vinthony/SadTalker,camenduru/wav2lip",
+        "vinthony/SadTalker,"
+        "camenduru/wav2lip,"
+        "KwaiVGI/LivePortrait",
     ).split(",")
     if x.strip()
 ]
 HF_TOKEN = os.environ.get("HF_TOKEN") or None
 HF_PER_SPACE_TIMEOUT = int(os.environ.get("HF_PER_SPACE_TIMEOUT", "75"))
-HF_DEAD = False
-HF_TALK_DEAD = False
 
 STORY_STATE_FILE = Path("story_state.json")
 STORY_ARCHIVE_FILE = Path("story_archive.json")
@@ -70,6 +74,8 @@ MADE_FOR_KIDS = os.environ.get("MADE_FOR_KIDS", "false").lower() == "true"
 MUSIC_FILE = os.environ.get("MUSIC_FILE", "music.mp3")
 
 SCENES_PER_PART = 2
+MIN_PARTS_PER_STORY = max(2, int(os.environ.get("MIN_PARTS_PER_STORY", "3")))
+MAX_PARTS_PER_STORY = max(MIN_PARTS_PER_STORY, int(os.environ.get("MAX_PARTS_PER_STORY", "6")))
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "2"))
 RETRY_WAIT_SECONDS = int(os.environ.get("RETRY_WAIT_SECONDS", "60"))
 
@@ -216,8 +222,18 @@ def validate_part(data, expected_part):
             if not str(sc.get(key, "")).strip():
                 raise RuntimeError(f"Scene {i + 1} is missing {key}.")
         sc.setdefault("is_speaking", True)
-    data["part_no"] = expected_part
-    data["is_final"] = bool(data.get("is_final", False))
+
+    part_no = int(expected_part)
+    raw_final = bool(data.get("is_final", False))
+    if part_no < MIN_PARTS_PER_STORY:
+        is_final = False
+    elif part_no >= MAX_PARTS_PER_STORY:
+        is_final = True
+    else:
+        is_final = raw_final
+
+    data["part_no"] = part_no
+    data["is_final"] = is_final
     for k, v in (
         ("story_title", ""), ("story_bible", ""), ("story_arc", ""),
         ("title", ""), ("recap", ""), ("description", ""), ("tags", []),
@@ -231,7 +247,7 @@ JSON_SHAPE = """{{
  "story_title":{title},
  "story_bible":"",
  "story_arc":"",
- "is_final":false,
+ "is_final":{is_final_str},
  "recap":"",
  "title":"",
  "hook_text":"",
@@ -252,14 +268,13 @@ Genre: {NICHE}
 Narration language: {LANGUAGE}
 Visual style: {STYLE}
 
-The complete story should naturally resolve over multiple daily parts, usually 3-6 parts.
+The complete story MUST span multiple parts ({MIN_PARTS_PER_STORY} to {MAX_PARTS_PER_STORY} parts).
+Part 1 MUST NEVER finish the full story—always set is_final=false and end on a strong cliffhanger.
 Each part has exactly 2 scenes. Each scene narration is ONE short sentence (max 12 words).
-Set is_final=true ONLY when the entire central story is resolved.
 
 Create a consistent character bible (appearance, face, hair or fur, body shape,
 clothing, colors, accessories) and keep every character identical in all parts.
-Start with an immediate visual hook. Each non-final part ends on a cliffhanger
-that makes viewers comment asking for the next part.
+Start with an immediate visual hook.
 Each scene has clear physical movement (walking, running, jumping, reacting, or speaking).
 
 image_prompt: English, vertical 9:16, detailed, describe the main character's exact look,
@@ -271,13 +286,24 @@ environment motion.
 title: curiosity-driven, under 55 characters (include Part 1). hook_text: at most 5 words in {LANGUAGE}.
 
 Return ONLY JSON:
-{JSON_SHAPE.format(title='""')}
+{JSON_SHAPE.format(title='""', is_final_str="false")}
 """
     return validate_part(gemini_json(prompt), 1)
 
 
 def generate_next_part(state):
     next_no = int(state["next_part"])
+    must_end = next_no >= MAX_PARTS_PER_STORY
+    can_end = next_no >= MIN_PARTS_PER_STORY
+    ending_rule = (
+        "This is the FINAL part of the story. Resolve the central plot completely and set is_final=true."
+        if must_end
+        else (
+            "You may set is_final=true ONLY if the central story arc resolves satisfyingly here; otherwise set is_final=false and end on a cliffhanger."
+            if can_end
+            else "The story is still unfolding. Set is_final=false and end on a cliffhanger for the next part."
+        )
+    )
     prompt = f"""
 Continue the SAME story. Do not start a new story.
 
@@ -285,20 +311,19 @@ Story title: {state['story_title']}
 Character bible: {state['story_bible']}
 Overall story arc: {state['story_arc']}
 Previous recap: {state['last_recap']}
-Current part number: {next_no}
+Current part number: {next_no} (planned story length: {MIN_PARTS_PER_STORY}-{MAX_PARTS_PER_STORY} parts)
 
 Create ONLY Part {next_no} with exactly 2 scenes, continuing directly from the previous event.
 Each scene narration is ONE short sentence (max 12 words), in {LANGUAGE}.
 Keep character faces, clothing, colors and style identical.
 Include clear physical action (walking, running, reacting, or speaking expressively).
-Non-final parts end on a strong cliffhanger. Set is_final=true ONLY if this part
-concludes the full story arc.
+{ending_rule}
 image_prompt and motion_prompt are English. Visual style: {STYLE}
 title: curiosity-driven, under 55 characters (include Part {next_no}).
 hook_text: at most 5 words in {LANGUAGE}.
 
 Return ONLY JSON:
-{JSON_SHAPE.format(title=json.dumps(state['story_title'], ensure_ascii=False))}
+{JSON_SHAPE.format(title=json.dumps(state['story_title'], ensure_ascii=False), is_final_str="true" if must_end else "false")}
 """
     return validate_part(gemini_json(prompt), next_no)
 
@@ -327,14 +352,23 @@ def get_or_create_part():
         state = create_story_state(data)
         save_story_state(state)
         return state, data
+
+    # Previous story finished completely on an earlier run -> archive it and start a brand new story
     if state.get("completed", False):
+        print("Previous story completed. Archiving full story before starting a new story...")
         archive_completed_story(state)
         data = generate_first_part()
         state = create_story_state(data)
         save_story_state(state)
         return state, data
+
+    # Current story is still in progress -> continue with pending or next part
     if state.get("pending_part"):
-        return state, state["pending_part"]
+        validated = validate_part(state["pending_part"], int(state.get("next_part", 1)))
+        state["pending_part"] = validated
+        save_story_state(state)
+        return state, validated
+
     data = generate_next_part(state)
     state["pending_part"] = data
     save_story_state(state)
@@ -417,7 +451,7 @@ def make_scene_image(prompt, index, seed):
 
 
 # ============================================================
-# HUGGING FACE REAL ANIMATION (WALK/RUN I2V + LIP-SYNC TALK)
+# HUGGING FACE REAL ANIMATION (TRY ALL UNTIL ONE SUCCEEDS)
 # ============================================================
 
 def enrich_motion_prompt(motion_prompt, scene):
@@ -518,16 +552,15 @@ def _build_i2v_args(info, image_path, prompt):
 
 
 def generate_ai_video(image_path, motion_prompt, output_path):
-    """Generates walking/running/acting I2V clip from free HF Spaces."""
-    global HF_DEAD
-    if HF_DEAD or not HF_I2V_SPACES:
-        raise RuntimeError("HF I2V Spaces disabled or quota reached.")
+    """Tries across ALL configured free HF I2V spaces until one produces a valid video."""
+    if not HF_I2V_SPACES:
+        raise RuntimeError("No HF I2V Spaces configured.")
 
     errors = []
     for space_id in HF_I2V_SPACES:
         start_t = time.time()
         try:
-            print("Connecting to HF I2V Space:", space_id)
+            print("Trying HF I2V Space:", space_id)
             client = _connect_gradio(space_id)
             api = client.view_api(return_format="dict", print_info=False)
             for endpoint, info in api.get("named_endpoints", {}).items():
@@ -537,20 +570,19 @@ def generate_ai_video(image_path, motion_prompt, output_path):
                 args = _build_i2v_args(info, image_path, motion_prompt)
                 if args is None:
                     continue
-                print(f"Running I2V {space_id} -> {endpoint}")
+                print(f"Submitting I2V -> {space_id} [{endpoint}]")
                 job = client.submit(*args, api_name=endpoint)
                 result = job.result(timeout=HF_PER_SPACE_TIMEOUT)
                 got = _extract_media_from_result(result, output_path)
                 if got:
+                    print(f"Success on I2V Space: {space_id}")
                     return got
             errors.append(f"{space_id}: no valid video")
         except Exception as exc:
-            msg = str(exc).lower()
-            errors.append(f"{space_id}: {str(exc)[:180]}")
-            print("HF I2V error:", str(exc)[:220])
-            if any(k in msg for k in ("exceeded your gpu quota", "zerogpu", "quota")):
-                HF_DEAD = True
-                break
+            errors.append(f"{space_id}: {str(exc)[:160]}")
+            print(f"I2V Space failed ({space_id}):", str(exc)[:200])
+            continue
+
     raise RuntimeError("; ".join(errors) or "All HF I2V Spaces failed")
 
 
@@ -586,15 +618,14 @@ def _build_talk_args(info, visual_source_path, voice_path):
 
 
 def generate_lip_sync_video(visual_source_path, voice_path, output_path):
-    """Attempts lip-sync talking animation on free HF Spaces; returns None if unavailable."""
-    global HF_TALK_DEAD
-    if HF_TALK_DEAD or not HF_TALK_SPACES:
+    """Tries across ALL configured free HF Talking/Lip-Sync spaces until one succeeds."""
+    if not HF_TALK_SPACES:
         return None
 
     for space_id in HF_TALK_SPACES:
         start_t = time.time()
         try:
-            print("Connecting to HF Talking/Lip-Sync Space:", space_id)
+            print("Trying HF Lip-Sync Space:", space_id)
             client = _connect_gradio(space_id)
             api = client.view_api(return_format="dict", print_info=False)
             for endpoint, info in api.get("named_endpoints", {}).items():
@@ -603,18 +634,16 @@ def generate_lip_sync_video(visual_source_path, voice_path, output_path):
                 args = _build_talk_args(info, visual_source_path, voice_path)
                 if args is None:
                     continue
-                print(f"Running Lip-Sync {space_id} -> {endpoint}")
+                print(f"Submitting Lip-Sync -> {space_id} [{endpoint}]")
                 job = client.submit(*args, api_name=endpoint)
                 result = job.result(timeout=HF_PER_SPACE_TIMEOUT)
                 got = _extract_media_from_result(result, output_path)
                 if got:
+                    print(f"Success on Lip-Sync Space: {space_id}")
                     return got
         except Exception as exc:
-            msg = str(exc).lower()
-            print("HF Lip-Sync error:", str(exc)[:220])
-            if any(k in msg for k in ("exceeded your gpu quota", "zerogpu", "quota")):
-                HF_TALK_DEAD = True
-                break
+            print(f"Lip-Sync Space failed ({space_id}):", str(exc)[:200])
+            continue
     return None
 
 
@@ -641,14 +670,14 @@ def generate_voice(text, output_path):
 
 
 # ============================================================
-# VIDEO PROCESSING
+# VIDEO PROCESSING (MULTI-POSE ALTERNATIVE + FALLBACK)
 # ============================================================
 
 VF_FILL = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS},setsar=1"
 
 
 def still_to_video(image_path, output_path, duration, index=0):
-    """Fallback animation with dynamic pan/zoom when AI video quota/space is busy."""
+    """Last-resort motion fallback with dynamic pan/zoom."""
     frames = max(30, int(duration * FPS) + 1)
     span = max(1, frames - 1)
     if index % 2 == 0:
@@ -670,6 +699,52 @@ def still_to_video(image_path, output_path, duration, index=0):
         "-pix_fmt", "yuv420p", str(output_path),
     ], timeout=180)
     return str(output_path)
+
+
+def multi_pose_to_video(base_image_path, scene, index, seed, output_path, duration):
+    """Alternative option when AI video spaces fail: multi-pose/action frames + smooth motion."""
+    pose_prompts = [
+        f"{scene['image_prompt']}, mid-stride walking/running action, expressive face, dynamic angle",
+        f"{scene['image_prompt']}, expressive speaking/reacting pose, mouth open talking, lively motion",
+    ]
+    pose_imgs = [str(base_image_path)]
+    for idx, pprompt in enumerate(pose_prompts, start=2):
+        p_path = WORK / f"scene_{index + 1}_pose{idx}.jpg"
+        try:
+            pose_imgs.append(generate_image(pprompt, p_path, seed + idx * 29))
+        except Exception:
+            continue
+
+    if len(pose_imgs) == 1:
+        return still_to_video(base_image_path, output_path, duration, index=index)
+
+    seg_dur = max(1.2, duration / len(pose_imgs))
+    seg_files = []
+    try:
+        for s_idx, img_p in enumerate(pose_imgs):
+            seg_out = WORK / f"scene_{index + 1}_seg{s_idx}.mp4"
+            still_to_video(img_p, seg_out, seg_dur, index=index + s_idx)
+            seg_files.append(seg_out)
+
+        concatenate_videos(seg_files, WORK / f"scene_{index + 1}_mp_raw.mp4")
+        run_cmd([
+            "ffmpeg", "-y", "-stream_loop", "-1",
+            "-i", str(WORK / f"scene_{index + 1}_mp_raw.mp4"),
+            "-t", f"{duration:.2f}", "-vf", VF_FILL, "-an",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+            "-pix_fmt", "yuv420p", str(output_path),
+        ], timeout=180)
+        if validate_media(output_path):
+            return str(output_path)
+    finally:
+        for sf in seg_files:
+            if Path(sf).exists():
+                Path(sf).unlink(missing_ok=True)
+        mp_raw = WORK / f"scene_{index + 1}_mp_raw.mp4"
+        if mp_raw.exists():
+            mp_raw.unlink(missing_ok=True)
+
+    return still_to_video(base_image_path, output_path, duration, index=index)
 
 
 def normalize_video(input_path, output_path, duration):
@@ -760,343 +835,4 @@ def add_caption(video_path, text, output_path, index):
     run_cmd([
         "ffmpeg", "-y", "-i", str(video_path), "-i", str(cap),
         "-filter_complex", "[0:v][1:v]overlay=0:0",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-        "-c:a", "copy", "-pix_fmt", "yuv420p", str(output_path),
-    ], timeout=180)
-    if not validate_media(output_path):
-        raise RuntimeError("Captioned clip is invalid.")
-    return str(output_path)
-
-
-def make_end_cta_image(part_no, is_final, output_path):
-    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    # Dark translucent banner near lower-middle for crisp readability
-    box_top, box_bot = int(H * 0.56), int(H * 0.71)
-    draw.rounded_rectangle(
-        [(60, box_top), (W - 60, box_bot)],
-        radius=36,
-        fill=(15, 15, 25, 215),
-        outline=(255, 215, 0, 255),
-        width=5,
-    )
-
-    if is_final:
-        line1 = "Story Complete! 🎉"
-        line2 = "Comment your thoughts below!"
-    else:
-        next_part = int(part_no) + 1
-        line1 = f"Comment 'Part {next_part}' for Part {next_part}!"
-        line2 = "Next part drops tomorrow 👇"
-
-    f1 = get_font(56)
-    f2 = get_font(46)
-    l1_lines = wrap_lines(draw, line1, f1, W - 160)
-    l2_lines = wrap_lines(draw, line2, f2, W - 160)
-
-    y = box_top + 24
-    for ln in l1_lines[:2]:
-        tw = draw.textbbox((0, 0), ln, font=f1)[2]
-        draw.text(
-            ((W - tw) // 2, y), ln, font=f1, fill=(255, 225, 0),
-            stroke_width=5, stroke_fill="black",
-        )
-        y += 66
-    for ln in l2_lines[:2]:
-        tw = draw.textbbox((0, 0), ln, font=f2)[2]
-        draw.text(
-            ((W - tw) // 2, y), ln, font=f2, fill="white",
-            stroke_width=4, stroke_fill="black",
-        )
-        y += 56
-
-    img.save(output_path)
-    return str(output_path)
-
-
-def add_ending_cta(video_path, part_no, is_final, output_path):
-    """Overlay comment CTA during the last ~2.5 seconds so viewers comment for next part."""
-    total_dur = get_duration(video_path)
-    cta_dur = min(2.5, max(1.0, total_dur * 0.2))
-    start_t = max(0.0, total_dur - cta_dur)
-    cta_png = WORK / "end_cta.png"
-    make_end_cta_image(part_no, is_final, cta_png)
-
-    run_cmd([
-        "ffmpeg", "-y", "-i", str(video_path), "-i", str(cta_png),
-        "-filter_complex", f"[0:v][1:v]overlay=0:0:enable='gte(t,{start_t:.2f})'[v]",
-        "-map", "[v]", "-map", "0:a?",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
-        "-c:a", "copy", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-        str(output_path),
-    ], timeout=240)
-    if not validate_media(output_path):
-        raise RuntimeError("CTA video is invalid.")
-    return str(output_path)
-
-
-def concatenate_videos(video_paths, output_path):
-    lst = WORK / "concat_list.txt"
-    with open(lst, "w", encoding="utf-8") as f:
-        for p in video_paths:
-            f.write("file '" + str(Path(p).resolve()).replace("'", "'\\''") + "'\n")
-    run_cmd([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(output_path),
-    ], timeout=240)
-    if not validate_media(output_path):
-        raise RuntimeError("Final concatenated video is invalid.")
-    return str(output_path)
-
-
-def add_background_music(video_path, output_path):
-    if not Path(MUSIC_FILE).exists():
-        shutil.copyfile(video_path, output_path)
-        return str(output_path)
-    run_cmd([
-        "ffmpeg", "-y", "-i", str(video_path), "-stream_loop", "-1", "-i", MUSIC_FILE,
-        "-filter_complex",
-        "[1:a]volume=0.10[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
-        "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-shortest",
-        "-movflags", "+faststart", str(output_path),
-    ], timeout=240)
-    if not validate_media(output_path):
-        raise RuntimeError("Music-mixed video is invalid.")
-    return str(output_path)
-
-
-# ============================================================
-# THUMBNAIL
-# ============================================================
-
-def make_thumbnail(image_path, text):
-    img = Image.open(image_path).convert("RGB")
-    cw, ch = img.size
-    crop_h = int(cw * 9 / 16)
-    top = max(0, (ch - crop_h) // 2 - 80)
-    bg = img.crop((0, top, cw, top + crop_h)).resize((1280, 720))
-    draw = ImageDraw.Draw(bg)
-    font = get_font(100)
-    lines = wrap_lines(draw, text, font, 1160)
-    y = 360 - 60 * len(lines[:2])
-    for line in lines[:2]:
-        w = draw.textbbox((0, 0), line, font=font)[2]
-        draw.text(
-            ((1280 - w) // 2, y), line, font=font, fill=(255, 225, 0),
-            stroke_width=8, stroke_fill="black",
-        )
-        y += 125
-    out = WORK / "thumbnail.jpg"
-    bg.save(out, quality=92)
-    return str(out)
-
-
-# ============================================================
-# YOUTUBE
-# ============================================================
-
-def youtube_service():
-    scopes = ["https://www.googleapis.com/auth/youtube.upload"]
-    if os.environ.get("YT_REFRESH_TOKEN"):
-        creds = Credentials(
-            None,
-            refresh_token=os.environ["YT_REFRESH_TOKEN"],
-            token_uri="https://oauth2.googleapis.com/token",
-            client_id=os.environ["YT_CLIENT_ID"],
-            client_secret=os.environ["YT_CLIENT_SECRET"],
-            scopes=scopes,
-        )
-        creds.refresh(Request())
-    else:
-        token_file = os.environ.get("YOUTUBE_TOKEN_FILE", "token.json")
-        if not Path(token_file).exists():
-            raise RuntimeError(
-                "No YouTube login: set YT_REFRESH_TOKEN, YT_CLIENT_ID, "
-                "YT_CLIENT_SECRET secrets (or provide token.json)."
-            )
-        creds = Credentials.from_authorized_user_file(token_file, scopes)
-        if creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-    if not creds.valid:
-        raise RuntimeError("YouTube OAuth token is invalid or expired.")
-    return build("youtube", "v3", credentials=creds, cache_discovery=False)
-
-
-def upload_youtube(video_path, thumbnail_path, data, state):
-    youtube = youtube_service()
-    part_no = int(data["part_no"])
-    is_final = bool(data.get("is_final", False))
-    base_title = str(data.get("title") or state["story_title"]).strip()
-    if f"part {part_no}" not in base_title.lower():
-        base_title = f"{base_title} - Part {part_no}"
-    title = base_title[:90]
-    if "#shorts" not in title.lower():
-        title += " #Shorts"
-
-    cta_line = (
-        "\n\n🎉 Story ends here! Comment what you loved most & Subscribe!"
-        if is_final
-        else f"\n\n👇 Comment 'Part {part_no + 1}' for Part {part_no + 1}! Next part coming soon!"
-    )
-    description = (
-        str(data.get("description", ""))
-        + f"\n\nStory: {state['story_title']}\nPart {part_no}"
-        + cta_line
-        + "\n\n#Shorts #cartoon #AIgenerated #Part" + str(part_no)
-    )
-    tags = data.get("tags", [])
-    if not isinstance(tags, list):
-        tags = []
-    body = {
-        "snippet": {
-            "title": title,
-            "description": description[:4900],
-            "tags": [str(t)[:100] for t in tags[:15]],
-            "categoryId": "24",
-        },
-        "status": {
-            "privacyStatus": PRIVACY,
-            "selfDeclaredMadeForKids": MADE_FOR_KIDS,
-            "containsSyntheticMedia": True,
-        },
-    }
-    media = MediaFileUpload(str(video_path), mimetype="video/mp4", resumable=True)
-    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    response = None
-    while response is None:
-        status, response = request.next_chunk()
-        if status:
-            print("YouTube upload:", int(status.progress() * 100), "%")
-    video_id = response["id"]
-    print("Uploaded:", f"https://youtu.be/{video_id}")
-    try:
-        youtube.thumbnails().set(
-            videoId=video_id,
-            media_body=MediaFileUpload(str(thumbnail_path), mimetype="image/jpeg"),
-        ).execute()
-    except Exception as exc:
-        print("Thumbnail skipped:", exc)
-    return video_id
-
-
-# ============================================================
-# BUILD VIDEO
-# ============================================================
-
-def build_scene(scene, index, part_no):
-    seed = (part_no * 101 + index * 7 + int(time.time()) % 1000)
-    image_path = make_scene_image(scene["image_prompt"], index, seed)
-
-    voice_path = WORK / f"scene_{index + 1}.mp3"
-    generate_voice(scene["narration"], voice_path)
-    raw_dur = get_duration(voice_path) + 0.5
-    dur = max(3.0, min(22.0, raw_dur))
-
-    video_path = WORK / f"scene_{index + 1}_video.mp4"
-    rich_motion = enrich_motion_prompt(scene["motion_prompt"], scene)
-    done = False
-
-    if HF_I2V_SPACES and not HF_DEAD:
-        try:
-            raw = WORK / f"scene_{index + 1}_raw.mp4"
-            generate_ai_video(image_path, rich_motion, raw)
-            normalize_video(raw, video_path, dur)
-            print(f"Scene {index + 1}: AI walk/run/action animation OK")
-            done = True
-        except Exception as exc:
-            print(f"Scene {index + 1}: AI motion failed, fallback zoom/pan:", str(exc)[:200])
-
-    if not done:
-        still_to_video(image_path, video_path, dur, index=index)
-
-    if scene.get("is_speaking", True):
-        talk_raw = WORK / f"scene_{index + 1}_talk_raw.mp4"
-        talked = generate_lip_sync_video(video_path if done else image_path, voice_path, talk_raw)
-        if talked:
-            try:
-                normalize_video(talked, video_path, dur)
-                print(f"Scene {index + 1}: Lip-sync talking OK")
-            except Exception as exc:
-                print(f"Scene {index + 1}: Lip-sync normalize skipped:", str(exc)[:160])
-
-    audio_path = WORK / f"scene_{index + 1}_audio.mp4"
-    add_audio_to_clip(video_path, voice_path, audio_path, dur)
-    final_path = WORK / f"scene_{index + 1}_final.mp4"
-    add_caption(audio_path, scene["narration"], final_path, index)
-    return str(final_path), str(image_path)
-
-
-def create_final_video(data):
-    clips, first_image = [], None
-    for index, scene in enumerate(data["scenes"]):
-        print(f"Scene {index + 1}/{len(data['scenes'])}")
-        clip, image = build_scene(scene, index, int(data["part_no"]))
-        clips.append(clip)
-        if first_image is None:
-            first_image = image
-    combined = WORK / "combined.mp4"
-    concatenate_videos(clips, combined)
-
-    with_cta = WORK / "combined_with_cta.mp4"
-    add_ending_cta(combined, int(data["part_no"]), bool(data.get("is_final", False)), with_cta)
-
-    with_music = WORK / "final_with_music.mp4"
-    add_background_music(with_cta, with_music)
-
-    final_path = WORK / f"story_part_{data['part_no']}.mp4"
-    shutil.copyfile(with_music, final_path)
-    if not validate_media(final_path):
-        raise RuntimeError("Final video failed validation.")
-    duration = get_duration(final_path)
-    print(f"Final video duration: {duration:.1f} seconds")
-    if duration > 60:
-        raise RuntimeError("Video exceeds the 60-second Shorts limit.")
-    return str(final_path), first_image
-
-
-# ============================================================
-# MAIN
-# ============================================================
-
-def main():
-    require_configuration()
-    print("=" * 55)
-    print("DAILY AI STORY SHORTS")
-    print("=" * 55)
-    state, data = get_or_create_part()
-    print("Story:", state["story_title"])
-    print("Part:", data["part_no"])
-    print("Final part:", data["is_final"])
-    video_path, first_image = create_final_video(data)
-    thumbnail_path = make_thumbnail(first_image, data.get("hook_text") or state["story_title"])
-    video_id = upload_youtube(video_path, thumbnail_path, data, state)
-
-    state.setdefault("uploaded_parts", []).append({
-        "part_no": data["part_no"],
-        "video_id": video_id,
-        "url": f"https://youtu.be/{video_id}",
-    })
-    state["last_recap"] = data.get("recap", "")
-    state["next_part"] = int(data["part_no"]) + 1
-    state["completed"] = bool(data["is_final"])
-    state["pending_part"] = None
-    save_story_state(state)
-    print("UPLOAD SUCCESS:", f"https://youtu.be/{video_id}")
-
-
-if __name__ == "__main__":
-    last_error = None
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            main()
-            break
-        except Exception as exc:
-            last_error = exc
-            print(f"Run attempt {attempt}/{MAX_RETRIES} failed: {exc}")
-            if attempt < MAX_RETRIES:
-                print("Retrying in", RETRY_WAIT_SECONDS, "seconds.")
-                time.sleep(RETRY_WAIT_SECONDS)
-    else:
-        raise SystemExit("All attempts failed: " + str(last_error))
+        "-c:v", "libx264", "-
