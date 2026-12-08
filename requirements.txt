@@ -3,3 +3,4 @@ edge-tts
 Pillow
 google-api-python-client
 google-auth
+gTTS
