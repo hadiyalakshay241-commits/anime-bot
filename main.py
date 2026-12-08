@@ -34,33 +34,60 @@ LANGUAGE = os.environ.get("LANGUAGE", "Hindi")
 VOICE = os.environ.get("VOICE", "hi-IN-SwaraNeural")
 
 NICHE = os.environ.get(
-    "NICHE", "original funny, emotional, mysterious 3D cartoon adventure")
+    "NICHE", "original funny, emotional, mysterious 3D cartoon adventure"
+)
 STYLE = os.environ.get(
     "STYLE",
     "high quality cinematic 3D cartoon animation, expressive characters, "
-    "detailed environment, vibrant colors, realistic cinematic lighting")
+    "detailed environment, vibrant colors, realistic cinematic lighting",
+)
 
-HF_SPACES = [x.strip() for x in os.environ.get(
-    "HF_SPACES", "Lightricks/ltx-video-distilled").split(",") if x.strip()]
+HF_I2V_SPACES = [
+    x.strip()
+    for x in os.environ.get(
+        "HF_I2V_SPACES",
+        "Lightricks/ltx-video-distilled,Wan-AI/Wan2.1-I2V-14B-480P,tencent/HunyuanVideo-I2V",
+    ).split(",")
+    if x.strip()
+]
+HF_TALK_SPACES = [
+    x.strip()
+    for x in os.environ.get(
+        "HF_TALK_SPACES",
+        "vinthony/SadTalker,camenduru/wav2lip",
+    ).split(",")
+    if x.strip()
+]
 HF_TOKEN = os.environ.get("HF_TOKEN") or None
-HF_DEAD = False  # set True when the free GPU quota is finished (stop wasting time)
+HF_PER_SPACE_TIMEOUT = int(os.environ.get("HF_PER_SPACE_TIMEOUT", "75"))
+HF_DEAD = False
+HF_TALK_DEAD = False
 
 STORY_STATE_FILE = Path("story_state.json")
+STORY_ARCHIVE_FILE = Path("story_archive.json")
 PRIVACY = os.environ.get("PRIVACY", "public")
 MADE_FOR_KIDS = os.environ.get("MADE_FOR_KIDS", "false").lower() == "true"
 MUSIC_FILE = os.environ.get("MUSIC_FILE", "music.mp3")
 
 SCENES_PER_PART = 2
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "2"))
-RETRY_WAIT_SECONDS = int(os.environ.get("RETRY_WAIT_SECONDS", "120"))
+RETRY_WAIT_SECONDS = int(os.environ.get("RETRY_WAIT_SECONDS", "60"))
 
 
 # ============================================================
 # GENERAL FUNCTIONS
 # ============================================================
 
-def run_cmd(args, timeout=None):
-    return subprocess.run(args, check=True, capture_output=True, timeout=timeout)
+def run_cmd(args, timeout=300):
+    try:
+        return subprocess.run(
+            args, check=True, capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Command timed out ({' '.join(args[:2])}) after {timeout}s") from exc
+    except subprocess.CalledProcessError as exc:
+        err_tail = (exc.stderr or "").strip()[-400:]
+        raise RuntimeError(f"Command failed ({' '.join(args[:2])}): {err_tail}") from exc
 
 
 def atomic_json_save(path, data):
@@ -89,10 +116,27 @@ def save_story_state(state):
     atomic_json_save(STORY_STATE_FILE, state)
 
 
+def archive_completed_story(state):
+    if not state:
+        return
+    archive = load_json(STORY_ARCHIVE_FILE, [])
+    if not isinstance(archive, list):
+        archive = []
+    entry = dict(state)
+    entry["archived_at"] = int(time.time())
+    archive.append(entry)
+    atomic_json_save(STORY_ARCHIVE_FILE, archive)
+
+
 def get_duration(path):
-    r = run_cmd(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                 "-of", "default=noprint_wrappers=1:nokey=1", str(path)])
-    return float(r.stdout.decode().strip())
+    r = run_cmd([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+    ], timeout=30)
+    val = float((r.stdout or "0").strip())
+    if val <= 0:
+        raise RuntimeError(f"Non-positive media duration for {path}")
+    return val
 
 
 def validate_media(path, min_bytes=3000):
@@ -119,7 +163,7 @@ def require_configuration():
 def gemini_models():
     models = []
     for m in [GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-3.5-flash"]:
-        if m == "gemini-2.5-flash":      # retired model name -> 404
+        if m == "gemini-2.5-flash":
             m = "gemini-3.5-flash-lite"
         if m not in models:
             models.append(m)
@@ -127,16 +171,21 @@ def gemini_models():
 
 
 def gemini_json(prompt):
-    body = {"contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseMimeType": "application/json"}}
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json"},
+    }
     last_error = None
     for model in gemini_models():
-        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-               f"{model}:generateContent")
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent"
+        )
         for attempt in range(3):
             try:
-                r = requests.post(url, json=body,
-                                  headers={"x-goog-api-key": GEMINI_KEY}, timeout=120)
+                r = requests.post(
+                    url, json=body, headers={"x-goog-api-key": GEMINI_KEY}, timeout=120
+                )
                 if r.status_code == 404:
                     last_error = f"model {model} not found"
                     print("Gemini model not found:", model)
@@ -166,10 +215,13 @@ def validate_part(data, expected_part):
         for key in ("narration", "image_prompt", "motion_prompt"):
             if not str(sc.get(key, "")).strip():
                 raise RuntimeError(f"Scene {i + 1} is missing {key}.")
+        sc.setdefault("is_speaking", True)
     data["part_no"] = expected_part
     data["is_final"] = bool(data.get("is_final", False))
-    for k, v in (("story_title", ""), ("story_bible", ""), ("story_arc", ""),
-                 ("title", ""), ("recap", ""), ("description", ""), ("tags", [])):
+    for k, v in (
+        ("story_title", ""), ("story_bible", ""), ("story_arc", ""),
+        ("title", ""), ("recap", ""), ("description", ""), ("tags", []),
+    ):
         data.setdefault(k, v)
     data.setdefault("hook_text", scenes[0]["narration"])
     return data
@@ -186,8 +238,8 @@ JSON_SHAPE = """{{
  "description":"",
  "tags":[],
  "scenes":[
-  {{"narration":"","image_prompt":"","motion_prompt":""}},
-  {{"narration":"","image_prompt":"","motion_prompt":""}}
+  {{"narration":"","is_speaking":true,"image_prompt":"","motion_prompt":""}},
+  {{"narration":"","is_speaking":true,"image_prompt":"","motion_prompt":""}}
  ]
 }}"""
 
@@ -200,19 +252,23 @@ Genre: {NICHE}
 Narration language: {LANGUAGE}
 Visual style: {STYLE}
 
-The complete story should naturally resolve over multiple daily parts, usually 3-8 parts.
-Each part has exactly 2 scenes. Each scene narration is ONE short sentence (max 14 words).
+The complete story should naturally resolve over multiple daily parts, usually 3-6 parts.
+Each part has exactly 2 scenes. Each scene narration is ONE short sentence (max 12 words).
 Set is_final=true ONLY when the entire central story is resolved.
 
 Create a consistent character bible (appearance, face, hair or fur, body shape,
 clothing, colors, accessories) and keep every character identical in all parts.
-Start with an immediate visual hook. Each non-final part ends on a cliffhanger.
-Each scene has one clear physical action.
+Start with an immediate visual hook. Each non-final part ends on a cliffhanger
+that makes viewers comment asking for the next part.
+Each scene has clear physical movement (walking, running, jumping, reacting, or speaking).
 
 image_prompt: English, vertical 9:16, detailed, describe the main character's exact look,
-medium shot with the face clearly visible, no text/logos.
-motion_prompt: English, describe character movement, camera movement, environment movement.
-title: curiosity-driven, under 60 characters. hook_text: at most 5 words in {LANGUAGE}.
+medium shot with the face clearly visible, clear body/limbs when walking or running,
+no text/logos.
+motion_prompt: English, explicitly describe character body movement (walking, running,
+arm/leg motion, facial expression, mouth speaking) plus dynamic camera movement and
+environment motion.
+title: curiosity-driven, under 55 characters (include Part 1). hook_text: at most 5 words in {LANGUAGE}.
 
 Return ONLY JSON:
 {JSON_SHAPE.format(title='""')}
@@ -221,6 +277,7 @@ Return ONLY JSON:
 
 
 def generate_next_part(state):
+    next_no = int(state["next_part"])
     prompt = f"""
 Continue the SAME story. Do not start a new story.
 
@@ -228,19 +285,22 @@ Story title: {state['story_title']}
 Character bible: {state['story_bible']}
 Overall story arc: {state['story_arc']}
 Previous recap: {state['last_recap']}
-Next part number: {state['next_part']}
+Current part number: {next_no}
 
-Create only the next part with exactly 2 scenes, continuing directly from the previous event.
-Each scene narration is ONE short sentence (max 14 words), in {LANGUAGE}.
+Create ONLY Part {next_no} with exactly 2 scenes, continuing directly from the previous event.
+Each scene narration is ONE short sentence (max 12 words), in {LANGUAGE}.
 Keep character faces, clothing, colors and style identical.
-Non-final parts end on a cliffhanger. is_final=true only when the whole story ends satisfyingly.
+Include clear physical action (walking, running, reacting, or speaking expressively).
+Non-final parts end on a strong cliffhanger. Set is_final=true ONLY if this part
+concludes the full story arc.
 image_prompt and motion_prompt are English. Visual style: {STYLE}
-title: curiosity-driven, under 60 characters. hook_text: at most 5 words in {LANGUAGE}.
+title: curiosity-driven, under 55 characters (include Part {next_no}).
+hook_text: at most 5 words in {LANGUAGE}.
 
 Return ONLY JSON:
 {JSON_SHAPE.format(title=json.dumps(state['story_title'], ensure_ascii=False))}
 """
-    return validate_part(gemini_json(prompt), int(state["next_part"]))
+    return validate_part(gemini_json(prompt), next_no)
 
 
 # ============================================================
@@ -262,7 +322,13 @@ def create_story_state(data):
 
 def get_or_create_part():
     state = load_story_state()
-    if state is None or state.get("completed", False):
+    if state is None:
+        data = generate_first_part()
+        state = create_story_state(data)
+        save_story_state(state)
+        return state, data
+    if state.get("completed", False):
+        archive_completed_story(state)
         data = generate_first_part()
         state = create_story_state(data)
         save_story_state(state)
@@ -276,7 +342,7 @@ def get_or_create_part():
 
 
 # ============================================================
-# IMAGE GENERATION (never leaves a blank screen)
+# IMAGE GENERATION
 # ============================================================
 
 def validate_image(path):
@@ -287,7 +353,7 @@ def validate_image(path):
             if img.width < 100 or img.height < 100:
                 return False
             g = img.convert("L").resize((64, 64))
-            return ImageStat.Stat(g).stddev[0] > 12   # reject blank/uniform images
+            return ImageStat.Stat(g).stddev[0] > 12
     except Exception:
         return False
 
@@ -302,16 +368,21 @@ def gradient_image(output_path, seed):
 
 
 def generate_image(prompt, output_path, seed):
-    full_prompt = (f"{STYLE}. {prompt}. Single cinematic frame, vertical 9:16, "
-                   "consistent character design, detailed environment, "
-                   "no text, no logo, no watermark.")
-    for attempt in range(5):
+    full_prompt = (
+        f"{STYLE}. {prompt}. Single cinematic frame, vertical 9:16, "
+        "consistent character design, detailed environment, "
+        "no text, no logo, no watermark."
+    )
+    for attempt in range(4):
         model = "flux" if attempt % 2 == 0 else "turbo"
-        url = ("https://image.pollinations.ai/prompt/" + urllib.parse.quote(full_prompt)
-               + f"?width=768&height=1365&model={model}&nologo=true&seed={seed + attempt * 17}")
+        url = (
+            "https://image.pollinations.ai/prompt/"
+            + urllib.parse.quote(full_prompt)
+            + f"?width=768&height=1365&model={model}&nologo=true&seed={seed + attempt * 17}"
+        )
         try:
             print(f"Generating image attempt {attempt + 1}")
-            r = requests.get(url, timeout=180)
+            r = requests.get(url, timeout=90)
             r.raise_for_status()
             Path(output_path).write_bytes(r.content)
             with Image.open(output_path) as img:
@@ -322,7 +393,7 @@ def generate_image(prompt, output_path, seed):
             print("Image was blank, retrying")
         except Exception as exc:
             print("Image try failed:", str(exc)[:150])
-        time.sleep(15 + 10 * attempt)
+        time.sleep(8 + 5 * attempt)
     raise RuntimeError("Image generation failed")
 
 
@@ -331,7 +402,7 @@ def make_scene_image(prompt, index, seed):
     try:
         return generate_image(prompt, path, seed)
     except Exception:
-        prev = WORK / f"scene_{index}.jpg"       # reuse previous scene image, different crop
+        prev = WORK / f"scene_{index}.jpg"
         if index > 0 and prev.exists():
             print("Reusing previous scene image")
             with Image.open(prev) as im:
@@ -346,84 +417,205 @@ def make_scene_image(prompt, index, seed):
 
 
 # ============================================================
-# HUGGING FACE IMAGE TO VIDEO (optional, with fallback)
+# HUGGING FACE REAL ANIMATION (WALK/RUN I2V + LIP-SYNC TALK)
 # ============================================================
 
-def generate_ai_video(image_path, motion_prompt, output_path):
-    """Returns video path, or raises. Caller falls back to zoom animation."""
-    global HF_DEAD
-    from gradio_client import Client, handle_file
-    errors = []
-    for space_id in HF_SPACES:
+def enrich_motion_prompt(motion_prompt, scene):
+    base = str(motion_prompt or "").strip()
+    narration = str(scene.get("narration", "")).lower()
+    action_hint = "expressive character walking, swinging arms and legs naturally, animated facial expression"
+    if any(w in narration for w in ("run", "fast", "escape", "chase", "bhag", "daud", "દોડ", "ભાગ")):
+        action_hint = "character running fast with energetic stride, dynamic limbs, wind in hair/clothes"
+    elif any(w in narration for w in ("walk", "step", "move", "chal", "ચાલ", "પગલાં")):
+        action_hint = "character walking forward steadily with natural body sway and expressive face"
+
+    talk_hint = ", mouth moving and speaking expressively in sync with dialogue" if scene.get("is_speaking", True) else ""
+    cam_hint = ", smooth cinematic tracking camera, fluid 3D animation, no static freeze"
+    if action_hint.split(",")[0].lower() not in base.lower():
+        return f"{base}, {action_hint}{talk_hint}{cam_hint}".strip(", ")
+    return f"{base}{talk_hint}{cam_hint}".strip(", ")
+
+
+def _extract_media_from_result(result, output_path):
+    candidates = []
+
+    def walk(val):
+        if isinstance(val, str):
+            low = val.lower()
+            if low.endswith((".mp4", ".webm", ".mov")) or os.path.isfile(val):
+                candidates.append(val)
+        elif isinstance(val, dict):
+            for k in ("video", "path", "url", "value"):
+                if k in val:
+                    walk(val[k])
+            for v in val.values():
+                walk(v)
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                walk(item)
+
+    walk(result)
+    for cand in candidates:
         try:
-            print("Connecting to Hugging Face Space:", space_id)
-            try:
-                client = Client(space_id, token=HF_TOKEN)
-            except TypeError:
-                client = Client(space_id, hf_token=HF_TOKEN)
+            if os.path.isfile(cand):
+                shutil.copyfile(cand, output_path)
+            elif str(cand).startswith(("http://", "https://")):
+                rr = requests.get(cand, timeout=120)
+                rr.raise_for_status()
+                Path(output_path).write_bytes(rr.content)
+            else:
+                continue
+            if validate_media(output_path):
+                return str(output_path)
+        except Exception:
+            continue
+    return None
+
+
+def _connect_gradio(space_id):
+    from gradio_client import Client
+
+    try:
+        return Client(space_id, token=HF_TOKEN, httpx_kwargs={"timeout": 45.0})
+    except TypeError:
+        try:
+            return Client(space_id, hf_token=HF_TOKEN)
+        except TypeError:
+            return Client(space_id)
+
+
+def _build_i2v_args(info, image_path, prompt):
+    params = info.get("parameters", [])
+    if not params:
+        return None
+    names = [str(p.get("parameter_name", "")).lower() for p in params]
+    if not any(k in n for n in names for k in ("image", "img", "frame")):
+        return None
+
+    from gradio_client import handle_file
+
+    args, used_img, used_prompt = [], False, False
+    for p, name in zip(params, names):
+        default = p.get("parameter_default")
+        has_default = bool(p.get("parameter_has_default")) or (default is not None)
+        if "negative" in name:
+            args.append("blur, flicker, frozen pose, distorted face, extra limbs, watermark, text")
+        elif any(k in name for k in ("image", "img", "frame")) and not used_img:
+            args.append(handle_file(str(image_path)))
+            used_img = True
+        elif any(k in name for k in ("image", "img", "frame")):
+            args.append(default if has_default else None)
+        elif any(k in name for k in ("prompt", "text", "motion", "caption")) and not used_prompt:
+            args.append(prompt)
+            used_prompt = True
+        elif "seed" in name:
+            args.append(random.randint(1, 999999))
+        elif has_default:
+            args.append(default)
+        else:
+            return None
+    return args if (used_img and used_prompt) else None
+
+
+def generate_ai_video(image_path, motion_prompt, output_path):
+    """Generates walking/running/acting I2V clip from free HF Spaces."""
+    global HF_DEAD
+    if HF_DEAD or not HF_I2V_SPACES:
+        raise RuntimeError("HF I2V Spaces disabled or quota reached.")
+
+    errors = []
+    for space_id in HF_I2V_SPACES:
+        start_t = time.time()
+        try:
+            print("Connecting to HF I2V Space:", space_id)
+            client = _connect_gradio(space_id)
             api = client.view_api(return_format="dict", print_info=False)
             for endpoint, info in api.get("named_endpoints", {}).items():
-                params = info.get("parameters", [])
-                names = [str(p.get("parameter_name", "")).lower() for p in params]
-                if not any("image" in n for n in names):
+                if time.time() - start_t > HF_PER_SPACE_TIMEOUT:
+                    errors.append(f"{space_id}: timeout")
+                    break
+                args = _build_i2v_args(info, image_path, motion_prompt)
+                if args is None:
                     continue
-                args, ok, used_prompt, used_image = [], True, False, False
-                for p, name in zip(params, names):
-                    default = p.get("parameter_default")
-                    if "negative" in name:
-                        args.append("blur, flicker, distorted face, extra limbs")
-                    elif "image" in name and not used_image:
-                        args.append(handle_file(str(image_path)))
-                        used_image = True
-                    elif "image" in name:
-                        args.append(default)
-                    elif ("prompt" in name or "text" in name) and not used_prompt:
-                        args.append(motion_prompt)
-                        used_prompt = True
-                    elif "seed" in name:
-                        args.append(random.randint(1, 999999))
-                    elif p.get("parameter_has_default") or default is not None:
-                        args.append(default)
-                    else:
-                        ok = False
-                        break
-                if not ok or not used_prompt:
-                    continue
-                print("Trying endpoint:", endpoint)
-                result = client.predict(*args, api_name=endpoint)
-                found = []
-
-                def walk(v):
-                    if isinstance(v, str) and v.lower().endswith((".mp4", ".webm", ".mov")):
-                        found.append(v)
-                    elif isinstance(v, dict):
-                        for x in v.values():
-                            walk(x)
-                    elif isinstance(v, (list, tuple)):
-                        for x in v:
-                            walk(x)
-                walk(result)
-                for cand in found:
-                    try:
-                        if os.path.isfile(cand):
-                            shutil.copyfile(cand, output_path)
-                        else:
-                            rr = requests.get(cand, timeout=240)
-                            rr.raise_for_status()
-                            Path(output_path).write_bytes(rr.content)
-                        if validate_media(output_path):
-                            return str(output_path)
-                    except Exception:
-                        continue
-            errors.append(f"{space_id}: no compatible endpoint/result")
+                print(f"Running I2V {space_id} -> {endpoint}")
+                job = client.submit(*args, api_name=endpoint)
+                result = job.result(timeout=HF_PER_SPACE_TIMEOUT)
+                got = _extract_media_from_result(result, output_path)
+                if got:
+                    return got
+            errors.append(f"{space_id}: no valid video")
         except Exception as exc:
             msg = str(exc).lower()
-            errors.append(f"{space_id}: {str(exc)[:200]}")
-            print("Space failed:", str(exc)[:250])
-            if any(k in msg for k in ("quota", "exceeded your", "zerogpu")):
+            errors.append(f"{space_id}: {str(exc)[:180]}")
+            print("HF I2V error:", str(exc)[:220])
+            if any(k in msg for k in ("exceeded your gpu quota", "zerogpu", "quota")):
                 HF_DEAD = True
                 break
-    raise RuntimeError("; ".join(errors) or "no Space")
+    raise RuntimeError("; ".join(errors) or "All HF I2V Spaces failed")
+
+
+def _build_talk_args(info, visual_source_path, voice_path):
+    params = info.get("parameters", [])
+    if not params:
+        return None
+    names = [str(p.get("parameter_name", "")).lower() for p in params]
+    has_audio_param = any(k in n for n in names for k in ("audio", "voice", "speech", "wav", "mp3"))
+    has_vis_param = any(k in n for n in names for k in ("image", "img", "face", "video", "source"))
+    if not (has_audio_param and has_vis_param):
+        return None
+
+    from gradio_client import handle_file
+
+    args, used_vis, used_aud = [], False, False
+    for p, name in zip(params, names):
+        default = p.get("parameter_default")
+        has_default = bool(p.get("parameter_has_default")) or (default is not None)
+        if any(k in name for k in ("audio", "voice", "speech", "wav", "mp3")) and not used_aud:
+            args.append(handle_file(str(voice_path)))
+            used_aud = True
+        elif any(k in name for k in ("image", "img", "face", "video", "source")) and not used_vis:
+            args.append(handle_file(str(visual_source_path)))
+            used_vis = True
+        elif "seed" in name:
+            args.append(random.randint(1, 999999))
+        elif has_default:
+            args.append(default)
+        else:
+            return None
+    return args if (used_vis and used_aud) else None
+
+
+def generate_lip_sync_video(visual_source_path, voice_path, output_path):
+    """Attempts lip-sync talking animation on free HF Spaces; returns None if unavailable."""
+    global HF_TALK_DEAD
+    if HF_TALK_DEAD or not HF_TALK_SPACES:
+        return None
+
+    for space_id in HF_TALK_SPACES:
+        start_t = time.time()
+        try:
+            print("Connecting to HF Talking/Lip-Sync Space:", space_id)
+            client = _connect_gradio(space_id)
+            api = client.view_api(return_format="dict", print_info=False)
+            for endpoint, info in api.get("named_endpoints", {}).items():
+                if time.time() - start_t > HF_PER_SPACE_TIMEOUT:
+                    break
+                args = _build_talk_args(info, visual_source_path, voice_path)
+                if args is None:
+                    continue
+                print(f"Running Lip-Sync {space_id} -> {endpoint}")
+                job = client.submit(*args, api_name=endpoint)
+                result = job.result(timeout=HF_PER_SPACE_TIMEOUT)
+                got = _extract_media_from_result(result, output_path)
+                if got:
+                    return got
+        except Exception as exc:
+            msg = str(exc).lower()
+            print("HF Lip-Sync error:", str(exc)[:220])
+            if any(k in msg for k in ("exceeded your gpu quota", "zerogpu", "quota")):
+                HF_TALK_DEAD = True
+                break
+    return None
 
 
 # ============================================================
@@ -444,7 +636,7 @@ def generate_voice(text, output_path):
                 return str(output_path)
         except Exception as exc:
             print("Voice failed:", str(exc)[:150])
-        time.sleep(4)
+        time.sleep(3)
     raise RuntimeError("Edge TTS did not create a valid audio file.")
 
 
@@ -455,37 +647,62 @@ def generate_voice(text, output_path):
 VF_FILL = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS},setsar=1"
 
 
-def still_to_video(image_path, output_path, duration):
-    """Fallback animation: slow zoom + pan on the picture."""
-    frames = int(duration * FPS) + 1
-    direction = random.choice(["iw/2-(iw/zoom/2)", f"(iw-iw/zoom)*on/{frames}"])
-    vf = (f"scale=1296:2304,zoompan=z='min(zoom+0.0012,1.25)':x='{direction}':"
-          f"y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS},format=yuv420p")
-    run_cmd(["ffmpeg", "-y", "-i", str(image_path), "-vf", vf, "-t", f"{duration:.2f}",
-             "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-             "-pix_fmt", "yuv420p", str(output_path)])
+def still_to_video(image_path, output_path, duration, index=0):
+    """Fallback animation with dynamic pan/zoom when AI video quota/space is busy."""
+    frames = max(30, int(duration * FPS) + 1)
+    span = max(1, frames - 1)
+    if index % 2 == 0:
+        x_expr = f"(iw-iw/zoom)*on/{span}"
+        y_expr = "ih/2-(ih/zoom/2)"
+    else:
+        x_expr = f"(iw-iw/zoom)*(1-on/{span})"
+        y_expr = f"max(0,min(ih-ih/zoom,(ih-ih/zoom)*(0.35+0.3*on/{span})))"
+
+    vf = (
+        f"scale=1296:2304:flags=lanczos,"
+        f"zoompan=z='min(zoom+0.0014,1.22)':x='{x_expr}':y='{y_expr}':"
+        f"d={frames}:s={W}x{H}:fps={FPS},format=yuv420p"
+    )
+    run_cmd([
+        "ffmpeg", "-y", "-i", str(image_path), "-vf", vf,
+        "-t", f"{duration:.2f}", "-an",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+        "-pix_fmt", "yuv420p", str(output_path),
+    ], timeout=180)
     return str(output_path)
 
 
 def normalize_video(input_path, output_path, duration):
-    """Make the AI clip exactly as long as the narration (forward+reverse loop)."""
+    """Make AI clip match narration duration cleanly (forward+reverse loop)."""
     pp = Path(str(output_path) + ".pp.mp4")
-    run_cmd(["ffmpeg", "-y", "-i", str(input_path), "-filter_complex",
-             "[0:v]split[a][b];[b]reverse[r];[a][r]concat=n=2:v=1:a=0[v]",
-             "-map", "[v]", "-an", str(pp)])
-    run_cmd(["ffmpeg", "-y", "-stream_loop", "-1", "-i", str(pp), "-t", f"{duration:.2f}",
-             "-vf", VF_FILL, "-an", "-c:v", "libx264", "-preset", "veryfast",
-             "-crf", "22", "-pix_fmt", "yuv420p", str(output_path)])
+    try:
+        run_cmd([
+            "ffmpeg", "-y", "-i", str(input_path),
+            "-filter_complex", "[0:v]split[a][b];[b]reverse[r];[a][r]concat=n=2:v=1:a=0[v]",
+            "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
+            str(pp),
+        ], timeout=180)
+        run_cmd([
+            "ffmpeg", "-y", "-stream_loop", "-1", "-i", str(pp),
+            "-t", f"{duration:.2f}", "-vf", VF_FILL, "-an",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+            "-pix_fmt", "yuv420p", str(output_path),
+        ], timeout=180)
+    finally:
+        if pp.exists():
+            pp.unlink(missing_ok=True)
     if not validate_media(output_path):
         raise RuntimeError("Normalized AI clip is invalid.")
     return str(output_path)
 
 
 def add_audio_to_clip(video_path, voice_path, output_path, duration):
-    run_cmd(["ffmpeg", "-y", "-i", str(video_path), "-i", str(voice_path),
-             "-filter_complex", "[1:a]aresample=44100,apad[a]",
-             "-map", "0:v:0", "-map", "[a]", "-t", f"{duration:.2f}",
-             "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", str(output_path)])
+    run_cmd([
+        "ffmpeg", "-y", "-i", str(video_path), "-i", str(voice_path),
+        "-filter_complex", "[1:a]aresample=44100,apad[a]",
+        "-map", "0:v:0", "-map", "[a]", "-t", f"{duration:.2f}",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", str(output_path),
+    ], timeout=180)
     if not validate_media(output_path):
         raise RuntimeError("Audio/video clip is invalid.")
     return str(output_path)
@@ -493,8 +710,12 @@ def add_audio_to_clip(video_path, voice_path, output_path, duration):
 
 def get_font(size):
     name = {"hindi": "NotoSansDevanagari", "gujarati": "NotoSansGujarati"}.get(
-        LANGUAGE.lower(), "NotoSans")
-    for pat in (f"/usr/share/fonts/**/{name}*Bold*.ttf", "/usr/share/fonts/**/DejaVuSans-Bold.ttf"):
+        LANGUAGE.lower(), "NotoSans"
+    )
+    for pat in (
+        f"/usr/share/fonts/**/{name}*Bold*.ttf",
+        "/usr/share/fonts/**/DejaVuSans-Bold.ttf",
+    ):
         found = sorted(glob.glob(pat, recursive=True), key=len)
         if found:
             return ImageFont.truetype(found[0], size)
@@ -524,8 +745,10 @@ def make_caption_image(text, output_path):
     y = int(H * 0.74)
     for line in lines[:4]:
         w = draw.textbbox((0, 0), line, font=font)[2]
-        draw.text(((W - w) // 2, y), line, font=font, fill="white",
-                  stroke_width=6, stroke_fill="black")
+        draw.text(
+            ((W - w) // 2, y), line, font=font, fill="white",
+            stroke_width=6, stroke_fill="black",
+        )
         y += 86
     img.save(output_path)
     return str(output_path)
@@ -534,12 +757,82 @@ def make_caption_image(text, output_path):
 def add_caption(video_path, text, output_path, index):
     cap = WORK / f"caption_{index}.png"
     make_caption_image(text, cap)
-    run_cmd(["ffmpeg", "-y", "-i", str(video_path), "-i", str(cap),
-             "-filter_complex", "[0:v][1:v]overlay=0:0",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-             "-c:a", "copy", "-pix_fmt", "yuv420p", str(output_path)])
+    run_cmd([
+        "ffmpeg", "-y", "-i", str(video_path), "-i", str(cap),
+        "-filter_complex", "[0:v][1:v]overlay=0:0",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+        "-c:a", "copy", "-pix_fmt", "yuv420p", str(output_path),
+    ], timeout=180)
     if not validate_media(output_path):
         raise RuntimeError("Captioned clip is invalid.")
+    return str(output_path)
+
+
+def make_end_cta_image(part_no, is_final, output_path):
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    # Dark translucent banner near lower-middle for crisp readability
+    box_top, box_bot = int(H * 0.56), int(H * 0.71)
+    draw.rounded_rectangle(
+        [(60, box_top), (W - 60, box_bot)],
+        radius=36,
+        fill=(15, 15, 25, 215),
+        outline=(255, 215, 0, 255),
+        width=5,
+    )
+
+    if is_final:
+        line1 = "Story Complete! 🎉"
+        line2 = "Comment your thoughts below!"
+    else:
+        next_part = int(part_no) + 1
+        line1 = f"Comment 'Part {next_part}' for Part {next_part}!"
+        line2 = "Next part drops tomorrow 👇"
+
+    f1 = get_font(56)
+    f2 = get_font(46)
+    l1_lines = wrap_lines(draw, line1, f1, W - 160)
+    l2_lines = wrap_lines(draw, line2, f2, W - 160)
+
+    y = box_top + 24
+    for ln in l1_lines[:2]:
+        tw = draw.textbbox((0, 0), ln, font=f1)[2]
+        draw.text(
+            ((W - tw) // 2, y), ln, font=f1, fill=(255, 225, 0),
+            stroke_width=5, stroke_fill="black",
+        )
+        y += 66
+    for ln in l2_lines[:2]:
+        tw = draw.textbbox((0, 0), ln, font=f2)[2]
+        draw.text(
+            ((W - tw) // 2, y), ln, font=f2, fill="white",
+            stroke_width=4, stroke_fill="black",
+        )
+        y += 56
+
+    img.save(output_path)
+    return str(output_path)
+
+
+def add_ending_cta(video_path, part_no, is_final, output_path):
+    """Overlay comment CTA during the last ~2.5 seconds so viewers comment for next part."""
+    total_dur = get_duration(video_path)
+    cta_dur = min(2.5, max(1.0, total_dur * 0.2))
+    start_t = max(0.0, total_dur - cta_dur)
+    cta_png = WORK / "end_cta.png"
+    make_end_cta_image(part_no, is_final, cta_png)
+
+    run_cmd([
+        "ffmpeg", "-y", "-i", str(video_path), "-i", str(cta_png),
+        "-filter_complex", f"[0:v][1:v]overlay=0:0:enable='gte(t,{start_t:.2f})'[v]",
+        "-map", "[v]", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+        "-c:a", "copy", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        str(output_path),
+    ], timeout=240)
+    if not validate_media(output_path):
+        raise RuntimeError("CTA video is invalid.")
     return str(output_path)
 
 
@@ -548,9 +841,11 @@ def concatenate_videos(video_paths, output_path):
     with open(lst, "w", encoding="utf-8") as f:
         for p in video_paths:
             f.write("file '" + str(Path(p).resolve()).replace("'", "'\\''") + "'\n")
-    run_cmd(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(output_path)])
+    run_cmd([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(output_path),
+    ], timeout=240)
     if not validate_media(output_path):
         raise RuntimeError("Final concatenated video is invalid.")
     return str(output_path)
@@ -560,11 +855,13 @@ def add_background_music(video_path, output_path):
     if not Path(MUSIC_FILE).exists():
         shutil.copyfile(video_path, output_path)
         return str(output_path)
-    run_cmd(["ffmpeg", "-y", "-i", str(video_path), "-stream_loop", "-1", "-i", MUSIC_FILE,
-             "-filter_complex",
-             "[1:a]volume=0.10[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
-             "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-shortest",
-             "-movflags", "+faststart", str(output_path)])
+    run_cmd([
+        "ffmpeg", "-y", "-i", str(video_path), "-stream_loop", "-1", "-i", MUSIC_FILE,
+        "-filter_complex",
+        "[1:a]volume=0.10[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
+        "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-shortest",
+        "-movflags", "+faststart", str(output_path),
+    ], timeout=240)
     if not validate_media(output_path):
         raise RuntimeError("Music-mixed video is invalid.")
     return str(output_path)
@@ -586,8 +883,10 @@ def make_thumbnail(image_path, text):
     y = 360 - 60 * len(lines[:2])
     for line in lines[:2]:
         w = draw.textbbox((0, 0), line, font=font)[2]
-        draw.text(((1280 - w) // 2, y), line, font=font, fill=(255, 225, 0),
-                  stroke_width=8, stroke_fill="black")
+        draw.text(
+            ((1280 - w) // 2, y), line, font=font, fill=(255, 225, 0),
+            stroke_width=8, stroke_fill="black",
+        )
         y += 125
     out = WORK / "thumbnail.jpg"
     bg.save(out, quality=92)
@@ -607,13 +906,16 @@ def youtube_service():
             token_uri="https://oauth2.googleapis.com/token",
             client_id=os.environ["YT_CLIENT_ID"],
             client_secret=os.environ["YT_CLIENT_SECRET"],
-            scopes=scopes)
+            scopes=scopes,
+        )
         creds.refresh(Request())
     else:
         token_file = os.environ.get("YOUTUBE_TOKEN_FILE", "token.json")
         if not Path(token_file).exists():
-            raise RuntimeError("No YouTube login: set YT_REFRESH_TOKEN, YT_CLIENT_ID, "
-                               "YT_CLIENT_SECRET secrets (or provide token.json).")
+            raise RuntimeError(
+                "No YouTube login: set YT_REFRESH_TOKEN, YT_CLIENT_ID, "
+                "YT_CLIENT_SECRET secrets (or provide token.json)."
+            )
         creds = Credentials.from_authorized_user_file(token_file, scopes)
         if creds.expired and creds.refresh_token:
             creds.refresh(Request())
@@ -624,20 +926,41 @@ def youtube_service():
 
 def upload_youtube(video_path, thumbnail_path, data, state):
     youtube = youtube_service()
-    title = str(data.get("title") or state["story_title"])[:90]
+    part_no = int(data["part_no"])
+    is_final = bool(data.get("is_final", False))
+    base_title = str(data.get("title") or state["story_title"]).strip()
+    if f"part {part_no}" not in base_title.lower():
+        base_title = f"{base_title} - Part {part_no}"
+    title = base_title[:90]
     if "#shorts" not in title.lower():
         title += " #Shorts"
-    description = (str(data.get("description", ""))
-                   + f"\n\nStory: {state['story_title']}\nPart {data['part_no']}"
-                   + "\n\n#Shorts #cartoon #AIgenerated")
+
+    cta_line = (
+        "\n\n🎉 Story ends here! Comment what you loved most & Subscribe!"
+        if is_final
+        else f"\n\n👇 Comment 'Part {part_no + 1}' for Part {part_no + 1}! Next part coming soon!"
+    )
+    description = (
+        str(data.get("description", ""))
+        + f"\n\nStory: {state['story_title']}\nPart {part_no}"
+        + cta_line
+        + "\n\n#Shorts #cartoon #AIgenerated #Part" + str(part_no)
+    )
     tags = data.get("tags", [])
     if not isinstance(tags, list):
         tags = []
     body = {
-        "snippet": {"title": title, "description": description[:4900],
-                    "tags": [str(t)[:100] for t in tags[:15]], "categoryId": "24"},
-        "status": {"privacyStatus": PRIVACY, "selfDeclaredMadeForKids": MADE_FOR_KIDS,
-                   "containsSyntheticMedia": True},
+        "snippet": {
+            "title": title,
+            "description": description[:4900],
+            "tags": [str(t)[:100] for t in tags[:15]],
+            "categoryId": "24",
+        },
+        "status": {
+            "privacyStatus": PRIVACY,
+            "selfDeclaredMadeForKids": MADE_FOR_KIDS,
+            "containsSyntheticMedia": True,
+        },
     }
     media = MediaFileUpload(str(video_path), mimetype="video/mp4", resumable=True)
     request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
@@ -649,9 +972,10 @@ def upload_youtube(video_path, thumbnail_path, data, state):
     video_id = response["id"]
     print("Uploaded:", f"https://youtu.be/{video_id}")
     try:
-        youtube.thumbnails().set(videoId=video_id,
-                                 media_body=MediaFileUpload(str(thumbnail_path),
-                                                            mimetype="image/jpeg")).execute()
+        youtube.thumbnails().set(
+            videoId=video_id,
+            media_body=MediaFileUpload(str(thumbnail_path), mimetype="image/jpeg"),
+        ).execute()
     except Exception as exc:
         print("Thumbnail skipped:", exc)
     return video_id
@@ -667,21 +991,35 @@ def build_scene(scene, index, part_no):
 
     voice_path = WORK / f"scene_{index + 1}.mp3"
     generate_voice(scene["narration"], voice_path)
-    dur = get_duration(voice_path) + 0.4          # clip is as long as the narration
+    raw_dur = get_duration(voice_path) + 0.5
+    dur = max(3.0, min(22.0, raw_dur))
 
     video_path = WORK / f"scene_{index + 1}_video.mp4"
+    rich_motion = enrich_motion_prompt(scene["motion_prompt"], scene)
     done = False
-    if HF_SPACES and not HF_DEAD:
+
+    if HF_I2V_SPACES and not HF_DEAD:
         try:
             raw = WORK / f"scene_{index + 1}_raw.mp4"
-            generate_ai_video(image_path, scene["motion_prompt"], raw)
+            generate_ai_video(image_path, rich_motion, raw)
             normalize_video(raw, video_path, dur)
-            print(f"Scene {index + 1}: real AI animation OK")
+            print(f"Scene {index + 1}: AI walk/run/action animation OK")
             done = True
         except Exception as exc:
-            print(f"Scene {index + 1}: AI animation failed, using zoom animation:", str(exc)[:200])
+            print(f"Scene {index + 1}: AI motion failed, fallback zoom/pan:", str(exc)[:200])
+
     if not done:
-        still_to_video(image_path, video_path, dur)
+        still_to_video(image_path, video_path, dur, index=index)
+
+    if scene.get("is_speaking", True):
+        talk_raw = WORK / f"scene_{index + 1}_talk_raw.mp4"
+        talked = generate_lip_sync_video(video_path if done else image_path, voice_path, talk_raw)
+        if talked:
+            try:
+                normalize_video(talked, video_path, dur)
+                print(f"Scene {index + 1}: Lip-sync talking OK")
+            except Exception as exc:
+                print(f"Scene {index + 1}: Lip-sync normalize skipped:", str(exc)[:160])
 
     audio_path = WORK / f"scene_{index + 1}_audio.mp4"
     add_audio_to_clip(video_path, voice_path, audio_path, dur)
@@ -700,8 +1038,13 @@ def create_final_video(data):
             first_image = image
     combined = WORK / "combined.mp4"
     concatenate_videos(clips, combined)
+
+    with_cta = WORK / "combined_with_cta.mp4"
+    add_ending_cta(combined, int(data["part_no"]), bool(data.get("is_final", False)), with_cta)
+
     with_music = WORK / "final_with_music.mp4"
-    add_background_music(combined, with_music)
+    add_background_music(with_cta, with_music)
+
     final_path = WORK / f"story_part_{data['part_no']}.mp4"
     shutil.copyfile(with_music, final_path)
     if not validate_media(final_path):
@@ -730,9 +1073,11 @@ def main():
     thumbnail_path = make_thumbnail(first_image, data.get("hook_text") or state["story_title"])
     video_id = upload_youtube(video_path, thumbnail_path, data, state)
 
-    state.setdefault("uploaded_parts", []).append(
-        {"part_no": data["part_no"], "video_id": video_id,
-         "url": f"https://youtu.be/{video_id}"})
+    state.setdefault("uploaded_parts", []).append({
+        "part_no": data["part_no"],
+        "video_id": video_id,
+        "url": f"https://youtu.be/{video_id}",
+    })
     state["last_recap"] = data.get("recap", "")
     state["next_part"] = int(data["part_no"]) + 1
     state["completed"] = bool(data["is_final"])
