@@ -18,7 +18,7 @@ VOICE = os.environ.get("VOICE", "hi-IN-SwaraNeural")
 if "Madhur" in VOICE:
     VOICE = "hi-IN-SwaraNeural"
 KOKORO_VOICE = os.environ.get("KOKORO_VOICE", "hf_alpha")
-PRIVACY = os.environ.get("PRIVACY", "private")
+PRIVACY = os.environ.get("PRIVACY", "public")
 NICHE = os.environ.get("NICHE", "an original anime-style short story with a twist ending")
 TOPICS_FILE = "used_topics.json"
 
