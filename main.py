@@ -1,9 +1,11 @@
 import os
 import re
+import io
 import glob
 import json
 import time
 import zlib
+import base64
 import random
 import shutil
 import asyncio
@@ -51,8 +53,6 @@ STYLE = os.environ.get(
     "expressive anime eyes, vertical 9:16",
 )
 
-# Structure only. Character look and setting are randomised per story (see pick_look)
-# so every story is original and not a copy of the reference video.
 REFERENCE_BLUEPRINT = os.environ.get(
     "REFERENCE_BLUEPRINT",
     "Story beats (always invent fresh names, characters and plot, never copy any existing video): "
@@ -81,6 +81,20 @@ SETTING = [
     "underground fighting league",
 ]
 
+# Kaggle LTX-Video settings
+ENABLE_KAGGLE_LTX = env_bool("ENABLE_KAGGLE_LTX", True)
+KAGGLE_USERNAME = os.environ.get("KAGGLE_USERNAME", "").strip()
+KAGGLE_KEY = os.environ.get("KAGGLE_KEY", "").strip()
+KAGGLE_KERNEL_SLUG = os.environ.get("KAGGLE_KERNEL_SLUG", "ltx-manhwa-i2v-worker").strip()
+KAGGLE_VIDEO_W = int(os.environ.get("KAGGLE_VIDEO_W", "512"))
+KAGGLE_VIDEO_H = int(os.environ.get("KAGGLE_VIDEO_H", "896"))
+KAGGLE_NUM_FRAMES = int(os.environ.get("KAGGLE_NUM_FRAMES", "97"))  # divisible by 8 + 1 works well for LTX
+KAGGLE_STEPS = int(os.environ.get("KAGGLE_STEPS", "25"))
+KAGGLE_BUDGET_SEC = int(os.environ.get("KAGGLE_BUDGET_SEC", "600"))
+KAGGLE_POLL_SEC = int(os.environ.get("KAGGLE_POLL_SEC", "15"))
+KAGGLE_MAX_WAIT_SEC = int(os.environ.get("KAGGLE_MAX_WAIT_SEC", "900"))
+KAGGLE_SCRIPT_FILE = os.environ.get("KAGGLE_SCRIPT_FILE", "").strip()
+
 HF_I2V_SPACES = [
     x.strip()
     for x in os.environ.get(
@@ -96,11 +110,10 @@ HF_TALK_SPACES = [
 ]
 HF_TOKEN = os.environ.get("HF_TOKEN") or None
 HF_PER_SPACE_TIMEOUT = int(os.environ.get("HF_PER_SPACE_TIMEOUT", "150"))
-HF_BUDGET_SECONDS = int(os.environ.get("HF_BUDGET_SECONDS", "480"))  # total HF time per run
+HF_BUDGET_SECONDS = int(os.environ.get("HF_BUDGET_SECONDS", "480"))
 HF_VIDEO_W = int(os.environ.get("HF_VIDEO_W", "512"))
 HF_VIDEO_H = int(os.environ.get("HF_VIDEO_H", "896"))
 STRICT_HF_ONLY = env_bool("STRICT_HF_ONLY", False)
-# Lip-sync models are made for real faces and usually break anime art, so it is off by default.
 ENABLE_LIPSYNC = env_bool("ENABLE_LIPSYNC", False)
 
 POLLINATIONS_TOKEN = os.environ.get("POLLINATIONS_TOKEN") or None
@@ -116,7 +129,7 @@ MUSIC_FILE = os.environ.get("MUSIC_FILE", "music.mp3")
 
 SCENES_PER_PART = 4
 MIN_SCENE_SECONDS = 5.0
-MAX_SHORT_SECONDS = int(os.environ.get("MAX_SHORT_SECONDS", "175"))  # Shorts can be up to 3 minutes
+MAX_SHORT_SECONDS = int(os.environ.get("MAX_SHORT_SECONDS", "175"))
 MIN_PARTS_PER_STORY = max(2, int(os.environ.get("MIN_PARTS_PER_STORY", "3")))
 MAX_PARTS_PER_STORY = max(MIN_PARTS_PER_STORY, int(os.environ.get("MAX_PARTS_PER_STORY", "6")))
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
@@ -126,15 +139,121 @@ RETRY_WAIT_SECONDS = int(os.environ.get("RETRY_WAIT_SECONDS", "60"))
 HF_FAILS = {}
 HF_SPENT = [0.0]
 LAST_IMAGE_REQ = [0.0]
+KAGGLE_CLIPS_CACHE = {}
+KAGGLE_BATCH_DONE = [False]
+
+
+# ============================================================
+# KAGGLE LTX-VIDEO WORKER TEMPLATE
+# ============================================================
+
+KAGGLE_WORKER_TEMPLATE = """# Runs ON KAGGLE (free GPU), pushed automatically by main.py. Do not run locally.
+import base64
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+
+PAYLOAD = json.loads(base64.b64decode("__PAYLOAD_B64__"))
+OUT = "/kaggle/working"
+CLIPS = OUT + "/clips"
+os.makedirs(CLIPS, exist_ok=True)
+
+results = {"run_id": PAYLOAD["run_id"], "scenes": {}}
+
+
+def save():
+    with open(OUT + "/results.json", "w") as f:
+        json.dump(results, f)
+
+
+save()
+
+try:
+    subprocess.check_call([
+        sys.executable, "-m", "pip", "install", "-q", "-U",
+        "diffusers", "accelerate", "bitsandbytes", "imageio-ffmpeg", "sentencepiece",
+    ])
+    import numpy as np
+    import torch
+    from PIL import Image
+    from diffusers import BitsAndBytesConfig as DiffusersBnB
+    from diffusers import LTXImageToVideoPipeline, LTXVideoTransformer3DModel
+    from diffusers.utils import export_to_video
+    from transformers import BitsAndBytesConfig, T5EncoderModel
+
+    results["gpus"] = torch.cuda.device_count()
+    W, H = PAYLOAD["width"], PAYLOAD["height"]
+    FRAMES, STEPS = PAYLOAD["num_frames"], PAYLOAD["steps"]
+    NEG = "worst quality, inconsistent motion, blurry, jittery, distorted, text, watermark, extra limbs"
+
+    text_encoder = T5EncoderModel.from_pretrained(
+        "Lightricks/LTX-Video", subfolder="text_encoder",
+        quantization_config=BitsAndBytesConfig(load_in_8bit=True), torch_dtype=torch.float16,
+    )
+    transformer = LTXVideoTransformer3DModel.from_pretrained(
+        "Lightricks/LTX-Video", subfolder="transformer",
+        quantization_config=DiffusersBnB(load_in_8bit=True), torch_dtype=torch.float16,
+    )
+    pipe = LTXImageToVideoPipeline.from_pretrained(
+        "Lightricks/LTX-Video", text_encoder=text_encoder, transformer=transformer,
+        torch_dtype=torch.float16, device_map="balanced",
+    )
+    try:
+        pipe.vae.enable_tiling()
+    except Exception:
+        pass
+except Exception as exc:
+    results["fatal"] = repr(exc)[:500]
+    save()
+    raise SystemExit(0)
+
+t0 = time.time()
+for sc in PAYLOAD["scenes"]:
+    sid = str(sc["id"])
+    if time.time() - t0 > PAYLOAD["budget_sec"]:
+        results["scenes"][sid] = {"ok": False, "err": "time budget reached"}
+        save()
+        continue
+    started = time.time()
+    try:
+        image = Image.open(io.BytesIO(base64.b64decode(sc["image_b64"]))).convert("RGB").resize((W, H))
+        frames = pipe(
+            image=image, prompt=sc["prompt"], negative_prompt=NEG,
+            width=W, height=H, num_frames=FRAMES, num_inference_steps=STEPS,
+            guidance_scale=3.0, generator=torch.Generator("cpu").manual_seed(sc["seed"]),
+        ).frames[0]
+        mid = np.asarray(frames[len(frames) // 2]).astype("float32")
+        if not np.isfinite(mid).all() or mid.std() < 4:
+            raise RuntimeError("blank or NaN frames")
+        export_to_video(frames, f"{CLIPS}/scene_{int(sc['id']):02d}.mp4", fps=24)
+        results["scenes"][sid] = {"ok": True, "sec": round(time.time() - started)}
+    except Exception as exc:
+        results["scenes"][sid] = {"ok": False, "err": repr(exc)[:300]}
+        torch.cuda.empty_cache()
+    save()
+    print("scene", sid, results["scenes"][sid], flush=True)
+
+print("done", json.dumps(results)[:2000])
+"""
 
 
 # ============================================================
 # GENERAL FUNCTIONS
 # ============================================================
 
-def run_cmd(args, timeout=300):
+def run_cmd(args, timeout=300, env=None):
     try:
-        return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(
+            args,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"Command timed out ({' '.join(args[:2])}) after {timeout}s") from exc
     except subprocess.CalledProcessError as exc:
@@ -263,12 +382,11 @@ def gemini_json(prompt):
     raise RuntimeError(f"Gemini request failed: {last_error}")
 
 
-_SCRIPTS = "\u0900-\u097F\u0A80-\u0AFF\u200c\u200d"  # Devanagari + Gujarati + joiners
+_SCRIPTS = "\u0900-\u097F\u0A80-\u0AFF\u200c\u200d"
 
 
 def sanitize_caption_text(text):
     txt = str(text or "")
-    # \b does not work next to Devanagari vowel signs, so use explicit look-arounds.
     txt = re.sub("(?<![" + _SCRIPTS + "])(?:फीट|एरा)(?![" + _SCRIPTS + "])", "ऑरा", txt)
     txt = re.sub("[^" + _SCRIPTS + r"A-Za-z0-9\s.,!?'\"\-।+]", " ", txt)
     return re.sub(r"\s+", " ", txt).strip()
@@ -526,7 +644,6 @@ def _throttle_images():
 
 
 def add_badge(path, text):
-    """Draws the gold AURA badge above the head, so the text is always sharp and correct."""
     text = str(text or "").strip()
     if not text:
         return
@@ -538,7 +655,7 @@ def add_badge(path, text):
     tw = d.textbbox((0, 0), text, font=font)[2]
     bw, bh = tw + 90, 120
     x, y = (W - bw) // 2, int(H * 0.17)
-    d.rounded_rectangle([(x - 10, y - 10), (x + bw + 10, y + bh + 10)], radius=34, fill=(255, 200, 40, 70))  # glow
+    d.rounded_rectangle([(x - 10, y - 10), (x + bw + 10, y + bh + 10)], radius=34, fill=(255, 200, 40, 70))
     d.rounded_rectangle([(x, y), (x + bw, y + bh)], radius=26, fill=(18, 14, 6, 235),
                         outline=(212, 175, 55, 255), width=7)
     d.text((W // 2, y + bh // 2), text, font=font, fill=(255, 215, 90, 255), anchor="mm")
@@ -550,7 +667,7 @@ def generate_image(prompt, output_path, seed, bible="", badge=""):
     bible_txt = f" Character guide: {str(bible).strip()}." if str(bible or "").strip() else ""
     full_prompt = (
         f"{STYLE}.{bible_txt} {prompt}. Single manhwa webtoon anime frame, vertical 9:16, "
-        "consistent character design, main character centered with head in the upper-middle and empty space above it, "
+        "consistent character design, main character centered with the head in the upper-middle and empty space above it, "
         "no text, no letters, no watermark."
     )
     headers = {"Authorization": f"Bearer {POLLINATIONS_TOKEN}"} if POLLINATIONS_TOKEN else {}
@@ -574,7 +691,7 @@ def generate_image(prompt, output_path, seed, bible="", badge=""):
             out.write_bytes(r.content)
             with Image.open(out) as img:
                 img = img.convert("RGB")
-                cw, ch = int(img.width * 0.94), int(img.height * 0.94)  # crops corner logo
+                cw, ch = int(img.width * 0.94), int(img.height * 0.94)
                 img = img.crop((0, 0, cw, ch)).resize((W, H), Image.Resampling.LANCZOS)
                 img.save(out, quality=94)
             if validate_image(out):
@@ -589,7 +706,7 @@ def generate_image(prompt, output_path, seed, bible="", badge=""):
 
 def make_scene_image(prompt, index, seed, bible="", badge=""):
     path = (WORK / f"scene_{index + 1}.jpg").resolve()
-    if validate_image(path):  # cached from an earlier attempt in this same run
+    if validate_image(path):
         return str(path)
     try:
         return generate_image(prompt, path, seed, bible=bible, badge=badge)
@@ -611,7 +728,7 @@ def make_scene_image(prompt, index, seed, bible="", badge=""):
 
 
 # ============================================================
-# HF SPACES (REAL ANIMATION) WITH TIME BUDGET + CIRCUIT BREAKER
+# MOTION PROMPTS + KAGGLE LTX-VIDEO + HF SPACES
 # ============================================================
 
 def enrich_motion_prompt(motion_prompt, scene):
@@ -627,6 +744,179 @@ def enrich_motion_prompt(motion_prompt, scene):
     if action_hint.split(",")[0].lower() not in base.lower():
         return f"{base}, {action_hint}{talk_hint}{cam_hint}".strip(", ")
     return f"{base}{talk_hint}{cam_hint}".strip(", ")
+
+
+def _kaggle_env_and_username():
+    env = dict(os.environ)
+    kaggle_json = Path.home() / ".kaggle" / "kaggle.json"
+    username = KAGGLE_USERNAME
+    key = KAGGLE_KEY
+
+    if kaggle_json.exists() and (not username or not key):
+        try:
+            kj = json.loads(kaggle_json.read_text(encoding="utf-8"))
+            username = username or str(kj.get("username", "")).strip()
+            key = key or str(kj.get("key", "")).strip()
+        except Exception:
+            pass
+
+    if username and key:
+        env["KAGGLE_USERNAME"] = username
+        env["KAGGLE_KEY"] = key
+        kaggle_json.parent.mkdir(parents=True, exist_ok=True)
+        if not kaggle_json.exists():
+            kaggle_json.write_text(json.dumps({"username": username, "key": key}), encoding="utf-8")
+            os.chmod(kaggle_json, 0o600)
+    return env, username
+
+
+def _encode_scene_b64(image_path):
+    with Image.open(image_path) as im:
+        rgb = im.convert("RGB").resize((KAGGLE_VIDEO_W, KAGGLE_VIDEO_H), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=90)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _load_kaggle_template():
+    if KAGGLE_SCRIPT_FILE and Path(KAGGLE_SCRIPT_FILE).exists():
+        return Path(KAGGLE_SCRIPT_FILE).read_text(encoding="utf-8")
+    return KAGGLE_WORKER_TEMPLATE
+
+
+def _run_kaggle_ltx_batch(scene_specs, story_seed):
+    """Pushes all scenes in a single Kaggle GPU kernel run and downloads generated scene_XX.mp4 clips."""
+    if not ENABLE_KAGGLE_LTX or not scene_specs:
+        return {}
+    if shutil.which("kaggle") is None:
+        print("Kaggle CLI not installed; skipping Kaggle LTX-Video.")
+        return {}
+
+    env, username = _kaggle_env_and_username()
+    if not username or not env.get("KAGGLE_KEY"):
+        print("KAGGLE_USERNAME / KAGGLE_KEY not configured; skipping Kaggle LTX-Video.")
+        return {}
+
+    run_id = f"manhwa_{int(time.time())}_{story_seed}"
+    slug = re.sub(r"[^a-z0-9-]+", "-", KAGGLE_KERNEL_SLUG.lower()).strip("-") or "ltx-manhwa-i2v-worker"
+    kernel_ref = f"{username}/{slug}"
+    k_dir = (WORK / "kaggle_job").resolve()
+    out_dir = (WORK / "kaggle_out").resolve()
+    k_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    payload_scenes = []
+    for item in scene_specs:
+        idx = int(item["index"])
+        payload_scenes.append({
+            "id": idx + 1,
+            "image_b64": _encode_scene_b64(item["image_path"]),
+            "prompt": item["motion_prompt"],
+            "seed": int(item["seed"]),
+        })
+
+    payload = {
+        "run_id": run_id,
+        "width": KAGGLE_VIDEO_W,
+        "height": KAGGLE_VIDEO_H,
+        "num_frames": KAGGLE_NUM_FRAMES,
+        "steps": KAGGLE_STEPS,
+        "budget_sec": KAGGLE_BUDGET_SEC,
+        "scenes": payload_scenes,
+    }
+    payload_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+    template_code = _load_kaggle_template()
+    if "__PAYLOAD_B64__" not in template_code:
+        print("Kaggle worker template missing __PAYLOAD_B64__ placeholder.")
+        return {}
+
+    script_py = k_dir / "worker.py"
+    script_py.write_text(template_code.replace("__PAYLOAD_B64__", payload_b64), encoding="utf-8")
+
+    meta = {
+        "id": kernel_ref,
+        "title": f"LTX Manhwa I2V {run_id}",
+        "code_file": "worker.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": True,
+        "enable_internet": True,
+        "dataset_sources": [],
+        "competition_sources": [],
+        "kernel_sources": [],
+    }
+    (k_dir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    try:
+        print(f"Pushing Kaggle GPU kernel: {kernel_ref}")
+        push_res = run_cmd(["kaggle", "kernels", "push", "-p", str(k_dir)], timeout=120, env=env)
+        print("Kaggle push:", (push_res.stdout or "").strip()[:200])
+    except Exception as exc:
+        print("Kaggle kernel push failed:", str(exc)[:240])
+        return {}
+
+    deadline = time.time() + KAGGLE_MAX_WAIT_SEC
+    status_text = ""
+    while time.time() < deadline:
+        time.sleep(KAGGLE_POLL_SEC)
+        try:
+            st = run_cmd(["kaggle", "kernels", "status", kernel_ref], timeout=60, env=env)
+            status_text = (st.stdout or "").strip()
+            print("Kaggle status:", status_text[:180])
+            low = status_text.lower()
+            if any(k in low for k in ("complete", "error", "cancel", "failed")):
+                break
+        except Exception as exc:
+            print("Kaggle status check warning:", str(exc)[:140])
+
+    try:
+        run_cmd(["kaggle", "kernels", "output", kernel_ref, "-p", str(out_dir)], timeout=120, env=env)
+    except Exception as exc:
+        print("Kaggle output download failed:", str(exc)[:240])
+        return {}
+
+    results_json = out_dir / "results.json"
+    if results_json.exists():
+        try:
+            res_data = json.loads(results_json.read_text(encoding="utf-8"))
+            if res_data.get("fatal"):
+                print("Kaggle worker fatal error:", res_data["fatal"])
+        except Exception:
+            pass
+
+    recovered = {}
+    for item in scene_specs:
+        idx = int(item["index"])
+        scene_num = idx + 1
+        for cand in (
+            out_dir / "clips" / f"scene_{scene_num:02d}.mp4",
+            out_dir / f"scene_{scene_num:02d}.mp4",
+            out_dir / "clips" / f"scene_{scene_num}.mp4",
+        ):
+            if validate_media(cand):
+                recovered[idx] = str(cand.resolve())
+                break
+    print(f"Kaggle LTX-Video clips ready: {len(recovered)}/{len(scene_specs)}")
+    return recovered
+
+
+def generate_kaggle_scene_video(index, image_path, motion_prompt, seed, story_seed, all_scenes=None, bible=""):
+    if index in KAGGLE_CLIPS_CACHE:
+        return KAGGLE_CLIPS_CACHE[index]
+    if KAGGLE_BATCH_DONE[0]:
+        return None
+
+    KAGGLE_BATCH_DONE[0] = True
+    specs = all_scenes if all_scenes else [{
+        "index": index,
+        "image_path": image_path,
+        "motion_prompt": motion_prompt,
+        "seed": seed,
+    }]
+    found = _run_kaggle_ltx_batch(specs, story_seed)
+    KAGGLE_CLIPS_CACHE.update(found)
+    return KAGGLE_CLIPS_CACHE.get(index)
 
 
 def _prepare_gradio_file(local_path):
@@ -706,7 +996,7 @@ def _build_i2v_args(info, staged_image_path, prompt):
         if "negative" in name:
             args.append("blur, flicker, frozen pose, static image, distorted face, extra limbs, watermark, text")
         elif "height" in name and numeric_default:
-            args.append(HF_VIDEO_H)  # portrait output so the 9:16 image is not cropped
+            args.append(HF_VIDEO_H)
         elif "width" in name and numeric_default:
             args.append(HF_VIDEO_W)
         elif any(k in name for k in ("image", "img", "frame", "input")) and not used_img:
@@ -760,8 +1050,6 @@ def _build_talk_args(info, staged_visual_path, staged_voice_path):
 
 
 def _run_hf(label, spaces, builder, builder_args, output_path):
-    """Try spaces in order. A space that failed twice is skipped for the rest of the run,
-    and total HF time per run is capped by HF_BUDGET_SECONDS."""
     started = time.time()
     errors = []
 
@@ -879,7 +1167,6 @@ def dynamic_pose_clip(image_path, output_path, duration, index=0):
         x_expr = f"(iw-iw/zoom)*(1-on/{span})"
         y_expr = f"max(0,min(ih-ih/zoom,(ih-ih/zoom)*(0.35+0.3*on/{span})))"
 
-    # Larger pre-scale = smoother, less jittery zoompan.
     vf = (
         f"scale=1620:2880:flags=lanczos,"
         f"zoompan=z='min(zoom+0.0018,1.25)':x='{x_expr}':y='{y_expr}':"
@@ -943,9 +1230,9 @@ def normalize_video(input_path, output_path, duration):
     try:
         run_cmd([
             "ffmpeg", "-y", "-i", str(inp),
-            "-filter_complex", "[0:v]split[a][b];[b]reverse[r];[a][r]concat=n=2:v=1:a=0[v]",
+            "-filter_complex", f"[0:v]fps={FPS},split[a][b];[b]reverse[r];[a][r]concat=n=2:v=1:a=0[v]",
             "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
-            str(pp),
+            "-pix_fmt", "yuv420p", str(pp),
         ], timeout=240)
         run_cmd([
             "ffmpeg", "-y", "-stream_loop", "-1", "-i", str(pp),
@@ -974,7 +1261,7 @@ def add_audio_to_clip(video_path, voice_path, output_path, duration):
 
 
 # ============================================================
-# FONTS & CAPTIONS (timed chunks, auto-fit, proper Indic shaping)
+# FONTS & CAPTIONS
 # ============================================================
 
 @lru_cache(maxsize=None)
@@ -1018,7 +1305,7 @@ def make_caption_image(text, output_path):
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     clean_text = sanitize_caption_text(text)
-    for size in (62, 54, 46, 40):  # shrink until it fits in 3 lines, never cut text
+    for size in (62, 54, 46, 40):
         font = get_font(size)
         lines = wrap_lines(draw, clean_text, font, W - 120)
         if len(lines) <= 3:
@@ -1040,7 +1327,6 @@ def split_caption_chunks(text, max_words=5):
 
 
 def add_caption(video_path, text, output_path, index, speech_dur):
-    """Shows the narration in short chunks timed with the speech instead of one big static block."""
     out = Path(output_path).resolve()
     chunks = split_caption_chunks(text)
     weights = [max(1, len(c)) for c in chunks]
@@ -1278,8 +1564,8 @@ def upload_youtube(video_path, thumbnail_path, data, state):
 # BUILD SCENE & FINAL VIDEO
 # ============================================================
 
-def build_scene(scene, index, part_no, bible="", story_seed=0):
-    seed = story_seed + index * 3  # same base seed per story = more consistent character look
+def build_scene(scene, index, part_no, bible="", story_seed=0, all_scenes=None):
+    seed = story_seed + index * 3
     image_path = make_scene_image(scene["image_prompt"], index, seed, bible=bible, badge=scene.get("badge", ""))
     if not validate_image(image_path):
         raise RuntimeError(f"Scene {index + 1} image failed verification.")
@@ -1290,24 +1576,46 @@ def build_scene(scene, index, part_no, bible="", story_seed=0):
         raise RuntimeError(f"Scene {index + 1} voice failed verification.")
 
     voice_dur = get_duration(voice_path)
-    dur = max(MIN_SCENE_SECONDS, voice_dur + 0.4)  # never cut the voice mid-sentence
+    dur = max(MIN_SCENE_SECONDS, voice_dur + 0.4)
 
     video_path = (WORK / f"scene_{index + 1}_video.mp4").resolve()
     rich_motion = enrich_motion_prompt(scene["motion_prompt"], scene)
 
-    hf_ok = False
-    try:
-        raw = (WORK / f"scene_{index + 1}_raw.mp4").resolve()
-        generate_ai_video(image_path, rich_motion, raw)
-        normalize_video(raw, video_path, dur)
-        print(f"Scene {index + 1}: HF AI video animation OK")
-        hf_ok = True
-    except Exception as exc:
-        if STRICT_HF_ONLY:
-            raise
-        print(f"Scene {index + 1}: HF unavailable ({str(exc)[:160]}), using multi-pose animation")
+    anim_ok = False
 
-    if not hf_ok:
+    # 1) Try Kaggle GPU LTX-Video first
+    try:
+        k_clip = generate_kaggle_scene_video(
+            index=index,
+            image_path=image_path,
+            motion_prompt=rich_motion,
+            seed=seed,
+            story_seed=story_seed,
+            all_scenes=all_scenes,
+            bible=bible,
+        )
+        if k_clip and validate_media(k_clip):
+            normalize_video(k_clip, video_path, dur)
+            print(f"Scene {index + 1}: Kaggle LTX-Video animation OK")
+            anim_ok = True
+    except Exception as exc:
+        print(f"Scene {index + 1}: Kaggle LTX-Video skipped ({str(exc)[:160]})")
+
+    # 2) Fallback to HuggingFace I2V Spaces
+    if not anim_ok:
+        try:
+            raw = (WORK / f"scene_{index + 1}_raw.mp4").resolve()
+            generate_ai_video(image_path, rich_motion, raw)
+            normalize_video(raw, video_path, dur)
+            print(f"Scene {index + 1}: HF AI video animation OK")
+            anim_ok = True
+        except Exception as exc:
+            if STRICT_HF_ONLY:
+                raise
+            print(f"Scene {index + 1}: HF unavailable ({str(exc)[:160]}), using multi-pose animation")
+
+    # 3) Fallback to Multi-Pose Zoom/Pan
+    if not anim_ok:
         multi_pose_animation(image_path, scene, index, seed, video_path, dur, bible=bible)
 
     if scene.get("is_speaking", True):
@@ -1330,13 +1638,36 @@ def build_scene(scene, index, part_no, bible="", story_seed=0):
 
 
 def create_final_video(data, bible="", story_seed=0):
+    KAGGLE_CLIPS_CACHE.clear()
+    KAGGLE_BATCH_DONE[0] = False
+
+    scenes = data["scenes"]
+    prepared_specs = []
+    for index, scene in enumerate(scenes):
+        seed = story_seed + index * 3
+        img_p = make_scene_image(scene["image_prompt"], index, seed, bible=bible, badge=scene.get("badge", ""))
+        prepared_specs.append({
+            "index": index,
+            "image_path": img_p,
+            "motion_prompt": enrich_motion_prompt(scene["motion_prompt"], scene),
+            "seed": seed,
+        })
+
     clips, first_image = [], None
-    for index, scene in enumerate(data["scenes"]):
-        print(f"Scene {index + 1}/{len(data['scenes'])}")
-        clip, image = build_scene(scene, index, int(data["part_no"]), bible=bible, story_seed=story_seed)
+    for index, scene in enumerate(scenes):
+        print(f"Scene {index + 1}/{len(scenes)}")
+        clip, image = build_scene(
+            scene,
+            index,
+            int(data["part_no"]),
+            bible=bible,
+            story_seed=story_seed,
+            all_scenes=prepared_specs,
+        )
         clips.append(clip)
         if first_image is None:
             first_image = image
+
     combined = (WORK / "combined.mp4").resolve()
     concatenate_videos(clips, combined)
 
@@ -1396,7 +1727,7 @@ def main():
 
 
 if __name__ == "__main__":
-    shutil.rmtree(WORK, ignore_errors=True)  # clean once per run; kept between retries so images are reused
+    shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir(parents=True, exist_ok=True)
     last_error = None
     for attempt in range(1, MAX_RETRIES + 1):
