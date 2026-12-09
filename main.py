@@ -9,6 +9,7 @@ import shutil
 import asyncio
 import subprocess
 import urllib.parse
+from io import BytesIO
 from pathlib import Path
 
 import requests
@@ -30,9 +31,10 @@ WORK.mkdir(parents=True, exist_ok=True)
 
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+POLLINATIONS_API_KEY = os.environ.get("POLLINATIONS_API_KEY", "").strip()
+AI_HORDE_API_KEY = os.environ.get("AI_HORDE_API_KEY", "0000000000").strip() or "0000000000"
 
 LANGUAGE = os.environ.get("LANGUAGE", "Hindi")
-# Reference video style deep, dramatic Hindi storytelling voice
 VOICE = os.environ.get("VOICE", "hi-IN-MadhurNeural")
 VOICE_RATE = os.environ.get("VOICE_RATE", "+4%")
 VOICE_PITCH = os.environ.get("VOICE_PITCH", "-8Hz")
@@ -51,7 +53,6 @@ STYLE = os.environ.get(
     "dynamic anime speed lines, glowing energy particles, expressive anime eyes, vertical 9:16",
 )
 
-# Complete Step-by-Step Blueprint extracted from reference video 49169_2.mp4
 REFERENCE_BLUEPRINT = """
 STEP-BY-STEP VIDEO BLUEPRINT (STRICTLY FOLLOW THIS PACING, VISUALS, AND STORY ARC):
 
@@ -432,7 +433,7 @@ def get_or_create_part():
 
 
 # ============================================================
-# IMAGE GENERATION & VERIFICATION
+# IMAGE GENERATION & VERIFICATION (MULTI-PROVIDER)
 # ============================================================
 
 def validate_image(path):
@@ -451,6 +452,108 @@ def validate_image(path):
         return False
 
 
+def _save_resized_jpg(raw_bytes, out_path):
+    out = Path(out_path).resolve()
+    with Image.open(BytesIO(raw_bytes)) as img:
+        img = img.convert("RGB")
+        cw, ch = int(img.width * 0.94), int(img.height * 0.94)
+        img = img.crop((0, 0, max(100, cw), max(100, ch))).resize((W, H), Image.Resampling.LANCZOS)
+        img.save(out, quality=95)
+    return validate_image(out)
+
+
+def _try_pollinations(full_prompt, out_path, seed):
+    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
+    urls = []
+    if POLLINATIONS_API_KEY:
+        urls.append(
+            "https://gen.pollinations.ai/image/"
+            + urllib.parse.quote(full_prompt)
+            + f"?width=768&height=1365&model=flux&nologo=true&seed={seed}"
+        )
+    urls.append(
+        "https://image.pollinations.ai/prompt/"
+        + urllib.parse.quote(full_prompt)
+        + f"?width=768&height=1365&model=flux&nologo=true&seed={seed}"
+    )
+    for url in urls:
+        try:
+            r = requests.get(url, headers=headers, timeout=75)
+            if r.status_code in (402, 503):
+                print(f"Pollinations returned {r.status_code}, switching provider...")
+                return False
+            r.raise_for_status()
+            if _save_resized_jpg(r.content, out_path):
+                return True
+        except Exception as exc:
+            print("Pollinations error:", str(exc)[:140])
+    return False
+
+
+def _try_hf_inference_image(full_prompt, out_path):
+    if not HF_TOKEN:
+        return False
+    headers = {"Authorization": f"Bearer {HF_TOKEN}"}
+    for model_id in (
+        "black-forest-labs/FLUX.1-schnell",
+        "stabilityai/stable-diffusion-xl-base-1.0",
+    ):
+        try:
+            r = requests.post(
+                f"https://api-inference.huggingface.co/models/{model_id}",
+                headers=headers,
+                json={"inputs": full_prompt},
+                timeout=120,
+            )
+            if r.status_code == 200 and _save_resized_jpg(r.content, out_path):
+                print(f"Image generated via HF Inference ({model_id})")
+                return True
+        except Exception as exc:
+            print(f"HF Inference image ({model_id}) failed:", str(exc)[:140])
+    return False
+
+
+def _try_ai_horde(full_prompt, out_path, seed):
+    try:
+        headers = {"apikey": AI_HORDE_API_KEY, "Content-Type": "application/json"}
+        req_body = {
+            "prompt": full_prompt[:950],
+            "params": {
+                "width": 512,
+                "height": 896,
+                "steps": 20,
+                "seed": str(seed),
+            },
+            "nsfw": False,
+            "censor_nsfw": True,
+        }
+        r = requests.post("https://stablehorde.net/api/v2/generate/async", json=req_body, headers=headers, timeout=45)
+        r.raise_for_status()
+        job_id = r.json().get("id")
+        if not job_id:
+            return False
+        deadline = time.time() + 140
+        while time.time() < deadline:
+            time.sleep(6)
+            st = requests.get(f"https://stablehorde.net/api/v2/generate/check/{job_id}", timeout=30).json()
+            if st.get("done"):
+                res = requests.get(f"https://stablehorde.net/api/v2/generate/status/{job_id}", timeout=30).json()
+                gens = res.get("generations") or []
+                if gens:
+                    img_url = gens[0].get("img")
+                    if img_url and str(img_url).startswith(("http://", "https://")):
+                        raw = requests.get(img_url, timeout=60).content
+                        if _save_resized_jpg(raw, out_path):
+                            print("Image generated via AI Horde")
+                            return True
+                return False
+            if st.get("faulted"):
+                return False
+    except Exception as exc:
+        print("AI Horde image failed:", str(exc)[:140])
+    return False
+
+
 def generate_image(prompt, output_path, seed, bible=""):
     out = Path(output_path).resolve()
     bible_txt = f" Character & badge guide: {str(bible).strip()}." if str(bible or "").strip() else ""
@@ -459,30 +562,17 @@ def generate_image(prompt, output_path, seed, bible=""):
         "consistent character design, glowing AURA rank badge floating above character head, "
         "high detail, no watermark."
     )
-    for attempt in range(5):
-        model = "flux" if attempt % 2 == 0 else "turbo"
-        url = (
-            "https://image.pollinations.ai/prompt/"
-            + urllib.parse.quote(full_prompt)
-            + f"?width=768&height=1365&model={model}&nologo=true&seed={seed + attempt * 19}"
-        )
-        try:
-            print(f"Generating manhwa keyframe attempt {attempt + 1}")
-            r = requests.get(url, timeout=90)
-            r.raise_for_status()
-            out.write_bytes(r.content)
-            with Image.open(out) as img:
-                img = img.convert("RGB")
-                cw, ch = int(img.width * 0.94), int(img.height * 0.94)
-                img = img.crop((0, 0, cw, ch)).resize((W, H), Image.Resampling.LANCZOS)
-                img.save(out, quality=95)
-            if validate_image(out):
-                return str(out)
-            print("Image was blank/corrupt, retrying...")
-        except Exception as exc:
-            print("Image generation try failed:", str(exc)[:150])
-        time.sleep(6 + 4 * attempt)
-    raise RuntimeError("Manhwa keyframe image generation failed after retries.")
+    for attempt in range(3):
+        s = seed + attempt * 23
+        print(f"Generating manhwa keyframe attempt {attempt + 1}")
+        if _try_pollinations(full_prompt, out, s):
+            return str(out)
+        if _try_ai_horde(full_prompt, out, s):
+            return str(out)
+        if _try_hf_inference_image(full_prompt, out):
+            return str(out)
+        time.sleep(5 * (attempt + 1))
+    raise RuntimeError("Manhwa keyframe image generation failed across providers.")
 
 
 def make_scene_image(prompt, index, seed, bible=""):
@@ -587,7 +677,6 @@ def _build_i2v_args(info, staged_image_path, prompt):
     if not params:
         return None
     names = [str(p.get("parameter_name", "")).lower() for p in params]
-    # Skip non-I2V endpoints (like upload/resize/audio/video endpoints)
     if any(k in n for n in names for k in ("audio", "voice", "speech", "video", "duo", "resize")):
         return None
     if not any(k in n for n in names for k in ("image", "img", "frame", "input")):
@@ -657,7 +746,6 @@ def _try_fal_i2v(image_path, motion_prompt, output_path):
 
 
 def generate_ai_video(image_path, motion_prompt, output_path):
-    """Generates real AI animation; keeps staged image alive until all attempts complete."""
     src_img = Path(image_path).resolve()
     if not src_img.exists():
         raise RuntimeError(f"Source image missing: {src_img}")
@@ -748,7 +836,6 @@ def _build_talk_args(info, staged_visual_path, staged_voice_path):
 
 
 def generate_lip_sync_video(visual_source_path, voice_path, output_path):
-    """Adds character lip-sync / facial animation when speaking."""
     if not HF_TALK_SPACES:
         return None
 
@@ -1148,154 +1235,3 @@ def upload_youtube(video_path, thumbnail_path, data, state):
     merged_tags = [str(t)[:100] for t in (tags + default_tags) if str(t).strip()][:15]
     body = {
         "snippet": {
-            "title": title,
-            "description": description[:4900],
-            "tags": merged_tags,
-            "categoryId": "24",
-        },
-        "status": {
-            "privacyStatus": PRIVACY,
-            "selfDeclaredMadeForKids": MADE_FOR_KIDS,
-            "containsSyntheticMedia": True,
-        },
-    }
-    media = MediaFileUpload(str(Path(video_path).resolve()), mimetype="video/mp4", resumable=True)
-    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    response = None
-    while response is None:
-        status, response = request.next_chunk()
-        if status:
-            print("YouTube upload:", int(status.progress() * 100), "%")
-    video_id = response["id"]
-    print("Uploaded:", f"https://youtu.be/{video_id}")
-    try:
-        youtube.thumbnails().set(
-            videoId=video_id,
-            media_body=MediaFileUpload(str(Path(thumbnail_path).resolve()), mimetype="image/jpeg"),
-        ).execute()
-    except Exception as exc:
-        print("Thumbnail skipped:", exc)
-    return video_id
-
-
-# ============================================================
-# BUILD SCENE & FINAL VIDEO (REAL AI ANIMATION REQUIRED)
-# ============================================================
-
-def build_scene(scene, index, part_no, bible=""):
-    seed = (part_no * 101 + index * 7 + int(time.time()) % 1000)
-    image_path = make_scene_image(scene["image_prompt"], index, seed, bible=bible)
-    if not validate_image(image_path):
-        raise RuntimeError(f"Scene {index + 1} image failed verification.")
-
-    voice_path = (WORK / f"scene_{index + 1}.mp3").resolve()
-    generate_voice(scene["narration"], voice_path)
-    if not validate_media(voice_path, min_bytes=1000):
-        raise RuntimeError(f"Scene {index + 1} voice failed verification.")
-
-    raw_dur = get_duration(voice_path) + 0.5
-    dur = max(6.0, min(15.0, raw_dur))
-
-    video_path = (WORK / f"scene_{index + 1}_video.mp4").resolve()
-    rich_motion = enrich_motion_prompt(scene["motion_prompt"], scene)
-
-    raw = (WORK / f"scene_{index + 1}_raw.mp4").resolve()
-    generate_ai_video(image_path, rich_motion, raw)
-    normalize_video(raw, video_path, dur)
-    print(f"Scene {index + 1}: Real AI video animation OK")
-
-    if scene.get("is_speaking", True):
-        talk_raw = (WORK / f"scene_{index + 1}_talk_raw.mp4").resolve()
-        talked = generate_lip_sync_video(video_path, voice_path, talk_raw)
-        if talked:
-            try:
-                normalize_video(talked, video_path, dur)
-                print(f"Scene {index + 1}: Lip-sync talking OK")
-            except Exception as exc:
-                print(f"Scene {index + 1}: Lip-sync normalize skipped:", str(exc)[:160])
-
-    audio_path = (WORK / f"scene_{index + 1}_audio.mp4").resolve()
-    add_audio_to_clip(video_path, voice_path, audio_path, dur)
-    final_path = (WORK / f"scene_{index + 1}_final.mp4").resolve()
-    add_caption(audio_path, scene["narration"], final_path, index)
-    if not validate_media(final_path):
-        raise RuntimeError(f"Scene {index + 1} final clip failed verification.")
-    return str(final_path), str(image_path)
-
-
-def create_final_video(data, bible=""):
-    clips, first_image = [], None
-    for index, scene in enumerate(data["scenes"]):
-        print(f"Scene {index + 1}/{len(data['scenes'])}")
-        clip, image = build_scene(scene, index, int(data["part_no"]), bible=bible)
-        clips.append(clip)
-        if first_image is None:
-            first_image = image
-    combined = (WORK / "combined.mp4").resolve()
-    concatenate_videos(clips, combined)
-
-    with_cta = (WORK / "combined_with_cta.mp4").resolve()
-    add_ending_cta(combined, int(data["part_no"]), bool(data.get("is_final", False)), with_cta)
-
-    with_music = (WORK / "final_with_music.mp4").resolve()
-    add_background_music(with_cta, with_music)
-
-    final_path = (WORK / f"story_part_{data['part_no']}.mp4").resolve()
-    shutil.copyfile(with_music, final_path)
-    if not validate_media(final_path):
-        raise RuntimeError("Final video failed validation.")
-    duration = get_duration(final_path)
-    print(f"Final video duration: {duration:.1f} seconds")
-    if duration > 60:
-        raise RuntimeError("Video exceeds the 60-second Shorts limit.")
-    return str(final_path), first_image
-
-
-# ============================================================
-# MAIN
-# ============================================================
-
-def main():
-    require_configuration()
-    print("=" * 55)
-    print("DAILY AI STORY SHORTS - REAL ANIMATION & BLUEPRINT")
-    print("=" * 55)
-    state, data = get_or_create_part()
-    print("Story:", state["story_title"])
-    print("Part:", data["part_no"])
-    print("Final part:", data["is_final"])
-    video_path, first_image = create_final_video(data, bible=state.get("story_bible", ""))
-    thumbnail_path = make_thumbnail(
-        first_image,
-        data.get("hook_text") or state["story_title"],
-        part_no=int(data["part_no"]),
-    )
-    video_id = upload_youtube(video_path, thumbnail_path, data, state)
-
-    state.setdefault("uploaded_parts", []).append({
-        "part_no": data["part_no"],
-        "video_id": video_id,
-        "url": f"https://youtu.be/{video_id}",
-    })
-    state["last_recap"] = data.get("recap", "")
-    state["next_part"] = int(data["part_no"]) + 1
-    state["completed"] = bool(data["is_final"])
-    state["pending_part"] = None
-    save_story_state(state)
-    print("UPLOAD SUCCESS:", f"https://youtu.be/{video_id}")
-
-
-if __name__ == "__main__":
-    last_error = None
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            main()
-            break
-        except Exception as exc:
-            last_error = exc
-            print(f"Run attempt {attempt}/{MAX_RETRIES} failed: {exc}")
-            if attempt < MAX_RETRIES:
-                print("Retrying in", RETRY_WAIT_SECONDS, "seconds...")
-                time.sleep(RETRY_WAIT_SECONDS)
-    else:
-        raise SystemExit("All attempts failed: " + str(last_error))
