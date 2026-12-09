@@ -3,6 +3,7 @@ import re
 import glob
 import json
 import time
+import base64
 import random
 import shutil
 import asyncio
@@ -35,6 +36,9 @@ LANGUAGE = os.environ.get("LANGUAGE", "Hindi")
 VOICE = os.environ.get("VOICE", "hi-IN-MadhurNeural")
 VOICE_RATE = os.environ.get("VOICE_RATE", "+4%")
 VOICE_PITCH = os.environ.get("VOICE_PITCH", "-8Hz")
+
+FAL_KEY = os.environ.get("FAL_KEY", "").strip()
+REPLICATE_API_TOKEN = os.environ.get("REPLICATE_API_TOKEN", "").strip()
 
 NICHE = os.environ.get(
     "NICHE",
@@ -71,7 +75,6 @@ STEP-BY-STEP VIDEO BLUEPRINT (STRICTLY FOLLOW THIS PACING, VISUALS, AND STORY AR
 - Short, punchy sentences that create curiosity and tension. Zero emojis.
 """
 
-# Ordered list of Free Hugging Face Image-to-Video Spaces for Real Animation
 HF_I2V_SPACES = [
     x.strip()
     for x in os.environ.get(
@@ -95,7 +98,6 @@ HF_TALK_SPACES = [
 HF_TOKEN = os.environ.get("HF_TOKEN") or None
 HF_PER_SPACE_TIMEOUT = int(os.environ.get("HF_PER_SPACE_TIMEOUT", "240"))
 
-# Strictly enforce Real AI Animation (never use static zoom/pan)
 STRICT_HF_ONLY = True
 
 STORY_STATE_FILE = Path("story_state.json")
@@ -489,7 +491,7 @@ def make_scene_image(prompt, index, seed, bible=""):
 
 
 # ============================================================
-# REAL AI VIDEO ANIMATION (WITH AUTOMATIC SPACE RETRY LOOP)
+# REAL AI VIDEO ANIMATION (FIXED STAGED FILE & QUOTA HANDLING)
 # ============================================================
 
 def enrich_motion_prompt(motion_prompt, scene):
@@ -585,6 +587,9 @@ def _build_i2v_args(info, staged_image_path, prompt):
     if not params:
         return None
     names = [str(p.get("parameter_name", "")).lower() for p in params]
+    # Skip non-I2V endpoints (like upload/resize/audio/video endpoints)
+    if any(k in n for n in names for k in ("audio", "voice", "speech", "video", "duo", "resize")):
+        return None
     if not any(k in n for n in names for k in ("image", "img", "frame", "input")):
         return None
 
@@ -615,17 +620,65 @@ def _build_i2v_args(info, staged_image_path, prompt):
     return None
 
 
+def _try_fal_i2v(image_path, motion_prompt, output_path):
+    if not FAL_KEY:
+        return None
+    b64 = base64.b64encode(Path(image_path).read_bytes()).decode("utf-8")
+    data_uri = f"data:image/jpeg;base64,{b64}"
+    headers = {"Authorization": f"Key {FAL_KEY}", "Content-Type": "application/json"}
+    for endpoint in (
+        "fal-ai/wan-i2v",
+        "fal-ai/kling-video/v1.6/pro/image-to-video",
+        "fal-ai/ltx-video/image-to-video",
+    ):
+        try:
+            r = requests.post(
+                f"https://fal.run/{endpoint}",
+                headers=headers,
+                json={"image_url": data_uri, "prompt": motion_prompt},
+                timeout=240,
+            )
+            r.raise_for_status()
+            res = r.json()
+            vid_url = (
+                (res.get("video") or {}).get("url")
+                or res.get("url")
+                or ((res.get("videos") or [{}])[0]).get("url")
+            )
+            if vid_url:
+                out = Path(output_path).resolve()
+                out.write_bytes(requests.get(vid_url, timeout=180).content)
+                if validate_media(out):
+                    print(f"REAL AI ANIMATION SUCCESS on fal.ai ({endpoint})")
+                    return str(out)
+        except Exception as exc:
+            print(f"fal.ai ({endpoint}) failed:", str(exc)[:160])
+    return None
+
+
 def generate_ai_video(image_path, motion_prompt, output_path):
-    """Cycles through ALL configured HF I2V spaces across multiple passes until real AI video is generated."""
+    """Generates real AI animation; keeps staged image alive until all attempts complete."""
+    src_img = Path(image_path).resolve()
+    if not src_img.exists():
+        raise RuntimeError(f"Source image missing: {src_img}")
+
+    fal_got = _try_fal_i2v(src_img, motion_prompt, output_path)
+    if fal_got:
+        return fal_got
+
     if not HF_I2V_SPACES:
         raise RuntimeError("No HF I2V Spaces configured.")
 
-    staged_img = _prepare_gradio_file(image_path)
+    staged_img = _prepare_gradio_file(src_img)
     errors = []
+    dead_spaces = set()
     try:
-        # 2 full passes over all spaces with cooldown if busy
         for cycle in range(1, 3):
             for space_id in HF_I2V_SPACES:
+                if space_id in dead_spaces:
+                    continue
+                if not staged_img.exists():
+                    staged_img = _prepare_gradio_file(src_img)
                 start_t = time.time()
                 try:
                     print(f"[Pass {cycle}/2] Trying HF I2V Space for real animation: {space_id}")
@@ -647,16 +700,20 @@ def generate_ai_video(image_path, motion_prompt, output_path):
                             return got
                     errors.append(f"{space_id}: no valid video returned")
                 except Exception as exc:
-                    errors.append(f"{space_id}: {str(exc)[:160]}")
-                    print(f"I2V Space busy/failed ({space_id}):", str(exc)[:200])
+                    msg = str(exc)
+                    low = msg.lower()
+                    errors.append(f"{space_id}: {msg[:160]}")
+                    print(f"I2V Space failed ({space_id}):", msg[:200])
+                    if any(k in low for k in ("zerogpu quota", "exceeded your", "401", "unauthorized", "not found", "repository not found")):
+                        dead_spaces.add(space_id)
                     continue
-            if cycle < 2:
-                print("All spaces busy on pass 1, waiting 30s before retrying all spaces...")
-                time.sleep(30)
+            if cycle < 2 and len(dead_spaces) < len(HF_I2V_SPACES):
+                print("Waiting 20s before retrying remaining active spaces...")
+                time.sleep(20)
     finally:
         staged_img.unlink(missing_ok=True)
 
-    raise RuntimeError("Real AI I2V generation failed after retrying all spaces: " + "; ".join(errors))
+    raise RuntimeError("Real AI I2V generation failed: " + "; ".join(errors))
 
 
 def _build_talk_args(info, staged_visual_path, staged_voice_path):
@@ -749,7 +806,6 @@ def generate_voice(text, output_path):
         try:
             asyncio.run(edge_voice(text, raw_mp3))
             if raw_mp3.exists() and raw_mp3.stat().st_size > 1000:
-                # Apply crisp broadcast compression & warmth matching reference storytelling voice
                 run_cmd([
                     "ffmpeg", "-y", "-i", str(raw_mp3),
                     "-af", "highpass=f=85,acompressor=threshold=-18dB:ratio=3:attack=15:release=150,volume=1.15",
