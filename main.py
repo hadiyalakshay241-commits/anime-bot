@@ -3,13 +3,11 @@ import re
 import glob
 import json
 import time
-import base64
 import random
 import shutil
 import asyncio
 import subprocess
 import urllib.parse
-from io import BytesIO
 from pathlib import Path
 
 import requests
@@ -22,7 +20,7 @@ from googleapiclient.http import MediaFileUpload
 
 
 # ============================================================
-# SETTINGS & STEP-BY-STEP REFERENCE BLUEPRINT (49169_2.MP4)
+# SETTINGS & FULL REFERENCE BLUEPRINT (FROM 49169_2.MP4)
 # ============================================================
 
 W, H, FPS = 1080, 1920, 30
@@ -31,57 +29,41 @@ WORK.mkdir(parents=True, exist_ok=True)
 
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-POLLINATIONS_API_KEY = os.environ.get("POLLINATIONS_API_KEY", "").strip()
-AI_HORDE_API_KEY = os.environ.get("AI_HORDE_API_KEY", "0000000000").strip() or "0000000000"
 
 LANGUAGE = os.environ.get("LANGUAGE", "Hindi")
-VOICE = os.environ.get("VOICE", "hi-IN-MadhurNeural")
-VOICE_RATE = os.environ.get("VOICE_RATE", "+4%")
-VOICE_PITCH = os.environ.get("VOICE_PITCH", "-8Hz")
-
-FAL_KEY = os.environ.get("FAL_KEY", "").strip()
-REPLICATE_API_TOKEN = os.environ.get("REPLICATE_API_TOKEN", "").strip()
+VOICE = os.environ.get("VOICE", "hi-IN-SwaraNeural")
 
 NICHE = os.environ.get(
     "NICHE",
-    "viral Korean manhwa webtoon underdog aura-ranking drama with rivalry, humiliation, and mystical awakening",
+    "viral Korean manhwa webtoon underdog aura-ranking drama with rivalry and mystical awakening",
 )
 STYLE = os.environ.get(
     "STYLE",
-    "Korean manhwa webtoon anime art style, bold black ink outlines, cel-shaded vibrant colors, "
-    "dramatic rim lighting and deep shadows, glowing neon AURA rank number badge floating directly above character heads, "
-    "dynamic anime speed lines, glowing energy particles, expressive anime eyes, vertical 9:16",
+    "Korean manhwa webtoon anime art style, bold ink outlines, cel-shaded and dramatic shadows, "
+    "glowing AURA rank badge floating above character heads, dynamic action lines and energy glow, "
+    "expressive anime eyes, vertical 9:16",
 )
 
-REFERENCE_BLUEPRINT = """
-STEP-BY-STEP VIDEO BLUEPRINT (STRICTLY FOLLOW THIS PACING, VISUALS, AND STORY ARC):
-
-[VISUAL & ART DIRECTION]
-- Art Style: High-quality Korean Manhwa / Webtoon anime illustration. Sharp linework, glowing eyes, dramatic shading.
-- Floating UI Element: Every character MUST have a glowing holographic/neon badge floating above their head showing 'AURA [Number]' (e.g., AURA 12 in dim grey/blue, AURA 750 in bright gold/red, AURA 5000 in blinding divine cyan/purple).
-- Character Consistency: Protagonist is a young underdog male with messy white/silver hair, sharp blue eyes, wearing a dark academy jacket over a white collared shirt.
-
-[STEP-BY-STEP NARRATIVE & SCENE FLOW FOR PART 1]
-- Step 1 (Scene 1 - The Mirror & Weak Reality): Close-up/medium shot of the protagonist looking worried and frustrated into a cracked or dimly lit bathroom/bedroom mirror. Floating above his head is a dim 'AURA 12' badge. Narration introduces his pathetic rank and inner pain.
-- Step 2 (Scene 2 - Academy Gate & Public Mockery): Wide-to-medium shot at a grand, imposing fantasy-modern academy gate. Wealthy, arrogant students walk past with bright glowing badges ('AURA 250', 'AURA 480', 'AURA 750') laughing and pointing at the protagonist's 'AURA 12'.
-- Step 3 (Scene 3 - Classroom Escalation & Rival's Humiliation): Inside a grand academy classroom/hall. A tall, arrogant rival with dark hair, smirking face, and a blazing 'AURA 950' badge knocks the protagonist's books down or pushes him, humiliating him in front of everyone while a high-aura female student watches.
-- Step 4 (Scene 4 - Nighttime Twist & Ancient Awakening - CLIFFHANGER): Nighttime at an abandoned ancient shrine/forest ruins under a glowing moon. Alone and defeated, the protagonist discovers an ancient sealed chest or glowing forbidden grimoire. As it bursts open with blinding blue/purple lightning, colossal ancient spirit entities with 'AURA 5000+' emerge, declaring his destiny is about to rewrite the world. End on an intense cliffhanger cut!
-
-[SUBSEQUENT PARTS FLOW (PART 2+)]
-- Directly continue from the cliffhanger: training/absorbing the ancient 5000+ aura, hiding his true power or shocking the academy in an evaluation test, defeating the arrogant 950-aura rival, and uncovering a larger mystery.
-
-[NARRATION & CAPTION RULES]
-- Language: Crisp, fast-paced, emotional Hindi storytelling.
-- Always write 'ऑरा' (never 'फीट' or 'एरा').
-- Short, punchy sentences that create curiosity and tension. Zero emojis.
-"""
+REFERENCE_BLUEPRINT = os.environ.get(
+    "REFERENCE_BLUEPRINT",
+    "Full video flow & style blueprint inspired by 49169_2.mp4 (always create fresh characters, "
+    "names, and plot beats rather than copying verbatim): "
+    "1) Opening & humiliation: A low-aura protagonist (e.g. AURA 10 or AURA 12, white messy hair, "
+    "blue eyes, dark jacket over white shirt) looks worried in a mirror before entering an academy/campus "
+    "where students show higher AURA badges (200+, 300+, 750+) and a rival mocks his low aura. "
+    "2) Classroom & rivalry escalation: The protagonist faces ridicule over his low aura score and "
+    "encounters a high-aura character (e.g. AURA 900+) while a rival interrupts and embarrasses him. "
+    "3) Nighttime twist & ancient awakening: Alone at night feeling defeated, he finds a glowing "
+    "mystical chest or ancient glowing book; powerful high-aura spirits/entities (1000+, 1500+, 2000+) "
+    "emerge with glowing energy beams, declaring his destiny is changing, ending on a dramatic cut. "
+    "Always write clean Hindi narration using 'ऑरा' (never 'फीट' or 'एरा') and no emojis.",
+)
 
 HF_I2V_SPACES = [
     x.strip()
     for x in os.environ.get(
         "HF_I2V_SPACES",
         "Lightricks/ltx-video-distilled,"
-        "Wan-AI/Wan2.1-I2V-14B-720P,"
         "THUDM/CogVideoX-5B-Space,"
         "multimodalart/stable-video-diffusion",
     ).split(",")
@@ -97,9 +79,8 @@ HF_TALK_SPACES = [
     if x.strip()
 ]
 HF_TOKEN = os.environ.get("HF_TOKEN") or None
-HF_PER_SPACE_TIMEOUT = int(os.environ.get("HF_PER_SPACE_TIMEOUT", "240"))
-
-STRICT_HF_ONLY = True
+HF_PER_SPACE_TIMEOUT = int(os.environ.get("HF_PER_SPACE_TIMEOUT", "180"))
+STRICT_HF_ONLY = os.environ.get("STRICT_HF_ONLY", "false").lower() == "true"
 
 STORY_STATE_FILE = Path("story_state.json")
 STORY_ARCHIVE_FILE = Path("story_archive.json")
@@ -110,7 +91,7 @@ MUSIC_FILE = os.environ.get("MUSIC_FILE", "music.mp3")
 SCENES_PER_PART = 4
 MIN_PARTS_PER_STORY = max(2, int(os.environ.get("MIN_PARTS_PER_STORY", "3")))
 MAX_PARTS_PER_STORY = max(MIN_PARTS_PER_STORY, int(os.environ.get("MAX_PARTS_PER_STORY", "6")))
-MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "6"))
+MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
 RETRY_WAIT_SECONDS = int(os.environ.get("RETRY_WAIT_SECONDS", "60"))
 
 
@@ -197,7 +178,7 @@ def require_configuration():
 
 
 # ============================================================
-# GEMINI STORY GENERATION (USING STEP-BY-STEP BLUEPRINT)
+# GEMINI STORY GENERATION
 # ============================================================
 
 def gemini_models():
@@ -321,25 +302,29 @@ def generate_first_part():
         else ""
     )
     prompt = f"""
-Create Part 1 of a viral Korean manhwa/webtoon anime story series.
-You MUST follow the exact Step-by-Step Reference Blueprint below so the video matches the exact style, pacing, floating AURA badges, humiliation drama, and mystical awakening cliffhanger.
+Create Part 1 of a viral, gripping Korean manhwa/webtoon anime story series
+following the full reference blueprint below for art style, floating AURA badges,
+rivalry/humiliation drama, mystical discovery, and a cliffhanger cut around 50-58 seconds.
 
-{REFERENCE_BLUEPRINT}
-
+Full reference blueprint: {REFERENCE_BLUEPRINT}
 Genre: {NICHE}
 Narration language: {LANGUAGE}
 Visual style: {STYLE}
 {avoid_clause}
 
-Create fresh character names (different from past stories) while strictly executing Step 1, Step 2, Step 3, and Step 4 across the 4 scenes of Part 1.
+Invent fresh character names and dramatic scenes following the blueprint's arc.
 The complete story MUST span {MIN_PARTS_PER_STORY} to {MAX_PARTS_PER_STORY} parts.
-Part 1 MUST set is_final=false and end on Step 4's major cliffhanger cut leading into Part 2.
+Part 1 MUST set is_final=false and end on a major cliffhanger cut leading into Part 2.
+Each part has 4 scenes. Each scene narration MUST be 2 short, punchy sentences
+(~22-28 words per scene, ~11-13s speech each) in {LANGUAGE}, with NO emojis,
+always spelling aura as "ऑरा".
 
-Each scene narration MUST be 2 short, high-tension sentences (~22-28 words per scene, ~11-13s speech each) in {LANGUAGE}, with NO emojis, always spelling aura as "ऑरा".
-
-In story_bible, lock in the protagonist's exact face, messy white/silver hair, blue eyes, dark academy jacket, and floating AURA badge design, plus the rival's appearance.
-image_prompt: Detailed English prompt for a vertical 9:16 Korean manhwa anime frame, clearly specifying the floating glowing 'AURA [number]' badge above each character's head, camera angle, lighting, and facial expressions.
-motion_prompt: Detailed English prompt describing real fluid anime motion: character body movement, hair/clothes swaying in wind, mouth talking/reacting, glowing aura energy pulsing, and dynamic anime camera motion.
+In story_bible, define the protagonist's exact look, outfit, and floating AURA badge
+so every scene and part stays consistent.
+image_prompt: English, vertical 9:16, manhwa/webtoon anime art with bold ink outlines,
+floating glowing AURA rank badge above character heads, clear expression and action.
+motion_prompt: English, describe realistic animated character movement (walking, running,
+turning, reacting, talking, glowing aura energy waves, and dynamic camera movement).
 title: viral catchy title under 55 characters (include Part 1). hook_text: at most 5 words in {LANGUAGE}.
 
 Return ONLY JSON:
@@ -362,11 +347,10 @@ def generate_next_part(state):
         )
     )
     prompt = f"""
-Continue the EXACT SAME manhwa/webtoon anime story right after the previous part's cut, following the Step-by-Step Reference Blueprint.
+Continue the EXACT SAME manhwa/webtoon anime story right after the previous part's cut.
 Do not start a new story. Target total part duration around 50-58 seconds (~1 minute).
 
-{REFERENCE_BLUEPRINT}
-
+Full reference blueprint: {REFERENCE_BLUEPRINT}
 Story title: {state['story_title']}
 Character bible: {state['story_bible']}
 Overall story arc: {state['story_arc']}
@@ -374,7 +358,8 @@ Previous recap: {state['last_recap']}
 Current part number: {next_no}
 
 Create ONLY Part {next_no} with 4 scenes continuing directly from the previous part.
-Each scene narration MUST be 2 short, dramatic sentences (~22-28 words per scene) in {LANGUAGE} with NO emojis, always spelling aura as "ऑरा".
+Each scene narration MUST be 2 short, dramatic sentences (~22-28 words per scene)
+in {LANGUAGE} with NO emojis, always spelling aura as "ऑरा".
 Keep character look, outfit, floating AURA rank badges, and manhwa anime style consistent.
 {ending_rule}
 image_prompt and motion_prompt are English. Visual style: {STYLE}
@@ -433,7 +418,7 @@ def get_or_create_part():
 
 
 # ============================================================
-# IMAGE GENERATION & VERIFICATION (MULTI-PROVIDER)
+# IMAGE GENERATION & VERIFICATION
 # ============================================================
 
 def validate_image(path):
@@ -452,163 +437,87 @@ def validate_image(path):
         return False
 
 
-def _save_resized_jpg(raw_bytes, out_path):
-    out = Path(out_path).resolve()
-    with Image.open(BytesIO(raw_bytes)) as img:
-        img = img.convert("RGB")
-        cw, ch = int(img.width * 0.94), int(img.height * 0.94)
-        img = img.crop((0, 0, max(100, cw), max(100, ch))).resize((W, H), Image.Resampling.LANCZOS)
-        img.save(out, quality=95)
-    return validate_image(out)
-
-
-def _try_pollinations(full_prompt, out_path, seed):
-    headers = {"Authorization": f"Bearer {POLLINATIONS_API_KEY}"} if POLLINATIONS_API_KEY else {}
-    urls = []
-    if POLLINATIONS_API_KEY:
-        urls.append(
-            "https://gen.pollinations.ai/image/"
-            + urllib.parse.quote(full_prompt)
-            + f"?width=768&height=1365&model=flux&nologo=true&seed={seed}"
-        )
-    urls.append(
-        "https://image.pollinations.ai/prompt/"
-        + urllib.parse.quote(full_prompt)
-        + f"?width=768&height=1365&model=flux&nologo=true&seed={seed}"
-    )
-    for url in urls:
-        try:
-            r = requests.get(url, headers=headers, timeout=75)
-            if r.status_code in (402, 503):
-                print(f"Pollinations returned {r.status_code}, switching provider...")
-                return False
-            r.raise_for_status()
-            if _save_resized_jpg(r.content, out_path):
-                return True
-        except Exception as exc:
-            print("Pollinations error:", str(exc)[:140])
-    return False
-
-
-def _try_hf_inference_image(full_prompt, out_path):
-    if not HF_TOKEN:
-        return False
-    headers = {"Authorization": f"Bearer {HF_TOKEN}"}
-    for model_id in (
-        "black-forest-labs/FLUX.1-schnell",
-        "stabilityai/stable-diffusion-xl-base-1.0",
-    ):
-        try:
-            r = requests.post(
-                f"https://api-inference.huggingface.co/models/{model_id}",
-                headers=headers,
-                json={"inputs": full_prompt},
-                timeout=120,
-            )
-            if r.status_code == 200 and _save_resized_jpg(r.content, out_path):
-                print(f"Image generated via HF Inference ({model_id})")
-                return True
-        except Exception as exc:
-            print(f"HF Inference image ({model_id}) failed:", str(exc)[:140])
-    return False
-
-
-def _try_ai_horde(full_prompt, out_path, seed):
-    try:
-        headers = {"apikey": AI_HORDE_API_KEY, "Content-Type": "application/json"}
-        req_body = {
-            "prompt": full_prompt[:950],
-            "params": {
-                "width": 512,
-                "height": 896,
-                "steps": 20,
-                "seed": str(seed),
-            },
-            "nsfw": False,
-            "censor_nsfw": True,
-        }
-        r = requests.post("https://stablehorde.net/api/v2/generate/async", json=req_body, headers=headers, timeout=45)
-        r.raise_for_status()
-        job_id = r.json().get("id")
-        if not job_id:
-            return False
-        deadline = time.time() + 140
-        while time.time() < deadline:
-            time.sleep(6)
-            st = requests.get(f"https://stablehorde.net/api/v2/generate/check/{job_id}", timeout=30).json()
-            if st.get("done"):
-                res = requests.get(f"https://stablehorde.net/api/v2/generate/status/{job_id}", timeout=30).json()
-                gens = res.get("generations") or []
-                if gens:
-                    img_url = gens[0].get("img")
-                    if img_url and str(img_url).startswith(("http://", "https://")):
-                        raw = requests.get(img_url, timeout=60).content
-                        if _save_resized_jpg(raw, out_path):
-                            print("Image generated via AI Horde")
-                            return True
-                return False
-            if st.get("faulted"):
-                return False
-    except Exception as exc:
-        print("AI Horde image failed:", str(exc)[:140])
-    return False
+def gradient_image(output_path, seed):
+    out = Path(output_path).resolve()
+    img = Image.new("RGB", (W, H))
+    d = ImageDraw.Draw(img)
+    for y in range(H):
+        c = int(30 + 90 * y / H)
+        d.line([(0, y), (W, y)], fill=(c, 20 + (seed * 7) % 60, 120 - c // 2))
+    img.save(out, quality=92)
 
 
 def generate_image(prompt, output_path, seed, bible=""):
     out = Path(output_path).resolve()
     bible_txt = f" Character & badge guide: {str(bible).strip()}." if str(bible or "").strip() else ""
     full_prompt = (
-        f"{STYLE}.{bible_txt} {prompt}. Single Korean manhwa webtoon anime frame, vertical 9:16, "
-        "consistent character design, glowing AURA rank badge floating above character head, "
-        "high detail, no watermark."
+        f"{STYLE}.{bible_txt} {prompt}. Single manhwa webtoon anime frame, vertical 9:16, "
+        "consistent character design, glowing AURA rank badge above character head, "
+        "no watermark."
     )
-    for attempt in range(3):
-        s = seed + attempt * 23
-        print(f"Generating manhwa keyframe attempt {attempt + 1}")
-        if _try_pollinations(full_prompt, out, s):
-            return str(out)
-        if _try_ai_horde(full_prompt, out, s):
-            return str(out)
-        if _try_hf_inference_image(full_prompt, out):
-            return str(out)
-        time.sleep(5 * (attempt + 1))
-    raise RuntimeError("Manhwa keyframe image generation failed across providers.")
+    for attempt in range(4):
+        model = "flux" if attempt % 2 == 0 else "turbo"
+        url = (
+            "https://image.pollinations.ai/prompt/"
+            + urllib.parse.quote(full_prompt)
+            + f"?width=768&height=1365&model={model}&nologo=true&seed={seed + attempt * 17}"
+        )
+        try:
+            print(f"Generating image attempt {attempt + 1}")
+            r = requests.get(url, timeout=90)
+            r.raise_for_status()
+            out.write_bytes(r.content)
+            with Image.open(out) as img:
+                img = img.convert("RGB")
+                cw, ch = int(img.width * 0.94), int(img.height * 0.94)
+                img = img.crop((0, 0, cw, ch)).resize((W, H), Image.Resampling.LANCZOS)
+                img.save(out, quality=94)
+            if validate_image(out):
+                return str(out)
+            print("Image was blank, retrying")
+        except Exception as exc:
+            print("Image try failed:", str(exc)[:150])
+        time.sleep(8 + 5 * attempt)
+    raise RuntimeError("Image generation failed")
 
 
 def make_scene_image(prompt, index, seed, bible=""):
     path = (WORK / f"scene_{index + 1}.jpg").resolve()
-    return generate_image(prompt, path, seed, bible=bible)
+    try:
+        return generate_image(prompt, path, seed, bible=bible)
+    except Exception:
+        prev = (WORK / f"scene_{index}.jpg").resolve()
+        if index > 0 and prev.exists():
+            print("Reusing previous scene image")
+            with Image.open(prev) as im:
+                im = im.convert("RGB")
+                z = 1.25
+                cw, ch = int(W / z), int(H / z)
+                x0, y0 = (seed * 53) % max(1, W - cw), (seed * 31) % max(1, H - ch)
+                im.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H)).save(path, quality=92)
+            return str(path)
+        gradient_image(path, seed)
+        return str(path)
 
 
 # ============================================================
-# REAL AI VIDEO ANIMATION (FIXED STAGED FILE & QUOTA HANDLING)
+# REAL ANIMATION (HF SPACES + MULTI-POSE ACTION + LIP-SYNC)
 # ============================================================
 
 def enrich_motion_prompt(motion_prompt, scene):
     base = str(motion_prompt or "").strip()
     narration = str(scene.get("narration", "")).lower()
-    action_hint = (
-        "fluid Korean anime character animation, natural breathing, blinking eyes, "
-        "swaying hair and clothes, glowing floating AURA badge pulsing with energy"
-    )
-    if any(w in narration for w in ("run", "fast", "escape", "chase", "bhag", "daud", "दौड़", "भाग")):
-        action_hint = (
-            "dynamic anime running action, fast body motion, flowing jacket and hair, "
-            "dramatic speed lines, glowing aura trails"
-        )
-    elif any(w in narration for w in ("walk", "step", "move", "chal", "चल", "पहुंचा")):
-        action_hint = (
-            "smooth anime character walking forward, dramatic head turn, expressive eyes, "
-            "flowing clothes and glowing floating aura badge"
-        )
-    elif any(w in narration for w in ("aura", "शक्ति", "ऊर्जा", "बक्सा", "साए", "चमक")):
-        action_hint = (
-            "intense anime power awakening, surging glowing energy waves, hair blowing upward, "
-            "floating particles and dramatic camera push-in"
-        )
+    action_hint = "expressive manhwa anime character walking, gesturing, and reacting with glowing AURA badge"
+    if any(w in narration for w in ("run", "fast", "escape", "chase", "bhag", "daud", "દોડ", "ભાગ", "दौड़", "भाग")):
+        action_hint = "manhwa character running and sprinting fast with energetic body motion, flowing hair and jacket, glowing aura"
+    elif any(w in narration for w in ("walk", "step", "move", "chal", "ચાલ", "पगलां", "चल")):
+        action_hint = "manhwa character walking forward with dramatic posture, swinging arms, and expressive face"
 
-    talk_hint = ", expressive anime mouth movement and facial reaction while speaking" if scene.get("is_speaking", True) else ""
-    return f"{base}, {action_hint}{talk_hint}, high framerate smooth animation".strip(", ")
+    talk_hint = ", mouth moving and speaking expressively in sync with dialogue" if scene.get("is_speaking", True) else ""
+    cam_hint = ", smooth manhwa camera pan and zoom, continuous realistic animation"
+    if action_hint.split(",")[0].lower() not in base.lower():
+        return f"{base}, {action_hint}{talk_hint}{cam_hint}".strip(", ")
+    return f"{base}{talk_hint}{cam_hint}".strip(", ")
 
 
 def _prepare_gradio_file(local_path):
@@ -677,8 +586,6 @@ def _build_i2v_args(info, staged_image_path, prompt):
     if not params:
         return None
     names = [str(p.get("parameter_name", "")).lower() for p in params]
-    if any(k in n for n in names for k in ("audio", "voice", "speech", "video", "duo", "resize")):
-        return None
     if not any(k in n for n in names for k in ("image", "img", "frame", "input")):
         return None
 
@@ -709,99 +616,43 @@ def _build_i2v_args(info, staged_image_path, prompt):
     return None
 
 
-def _try_fal_i2v(image_path, motion_prompt, output_path):
-    if not FAL_KEY:
-        return None
-    b64 = base64.b64encode(Path(image_path).read_bytes()).decode("utf-8")
-    data_uri = f"data:image/jpeg;base64,{b64}"
-    headers = {"Authorization": f"Key {FAL_KEY}", "Content-Type": "application/json"}
-    for endpoint in (
-        "fal-ai/wan-i2v",
-        "fal-ai/kling-video/v1.6/pro/image-to-video",
-        "fal-ai/ltx-video/image-to-video",
-    ):
-        try:
-            r = requests.post(
-                f"https://fal.run/{endpoint}",
-                headers=headers,
-                json={"image_url": data_uri, "prompt": motion_prompt},
-                timeout=240,
-            )
-            r.raise_for_status()
-            res = r.json()
-            vid_url = (
-                (res.get("video") or {}).get("url")
-                or res.get("url")
-                or ((res.get("videos") or [{}])[0]).get("url")
-            )
-            if vid_url:
-                out = Path(output_path).resolve()
-                out.write_bytes(requests.get(vid_url, timeout=180).content)
-                if validate_media(out):
-                    print(f"REAL AI ANIMATION SUCCESS on fal.ai ({endpoint})")
-                    return str(out)
-        except Exception as exc:
-            print(f"fal.ai ({endpoint}) failed:", str(exc)[:160])
-    return None
-
-
 def generate_ai_video(image_path, motion_prompt, output_path):
-    src_img = Path(image_path).resolve()
-    if not src_img.exists():
-        raise RuntimeError(f"Source image missing: {src_img}")
-
-    fal_got = _try_fal_i2v(src_img, motion_prompt, output_path)
-    if fal_got:
-        return fal_got
-
+    """Tries across ALL configured HF I2V spaces cleanly with staged file paths."""
     if not HF_I2V_SPACES:
         raise RuntimeError("No HF I2V Spaces configured.")
 
-    staged_img = _prepare_gradio_file(src_img)
+    staged_img = _prepare_gradio_file(image_path)
     errors = []
-    dead_spaces = set()
     try:
-        for cycle in range(1, 3):
-            for space_id in HF_I2V_SPACES:
-                if space_id in dead_spaces:
-                    continue
-                if not staged_img.exists():
-                    staged_img = _prepare_gradio_file(src_img)
-                start_t = time.time()
-                try:
-                    print(f"[Pass {cycle}/2] Trying HF I2V Space for real animation: {space_id}")
-                    client = _connect_gradio(space_id)
-                    api = client.view_api(return_format="dict", print_info=False)
-                    for endpoint, info in api.get("named_endpoints", {}).items():
-                        if time.time() - start_t > HF_PER_SPACE_TIMEOUT:
-                            errors.append(f"{space_id}: timeout")
-                            break
-                        args = _build_i2v_args(info, staged_img, motion_prompt)
-                        if args is None:
-                            continue
-                        print(f"Submitting Real Animation Job -> {space_id} [{endpoint}]")
-                        job = client.submit(*args, api_name=endpoint)
-                        result = job.result(timeout=HF_PER_SPACE_TIMEOUT)
-                        got = _extract_media_from_result(result, output_path)
-                        if got:
-                            print(f"REAL AI ANIMATION SUCCESS on {space_id}")
-                            return got
-                    errors.append(f"{space_id}: no valid video returned")
-                except Exception as exc:
-                    msg = str(exc)
-                    low = msg.lower()
-                    errors.append(f"{space_id}: {msg[:160]}")
-                    print(f"I2V Space failed ({space_id}):", msg[:200])
-                    if any(k in low for k in ("zerogpu quota", "exceeded your", "401", "unauthorized", "not found", "repository not found")):
-                        dead_spaces.add(space_id)
-                    continue
-            if cycle < 2 and len(dead_spaces) < len(HF_I2V_SPACES):
-                print("Waiting 20s before retrying remaining active spaces...")
-                time.sleep(20)
+        for space_id in HF_I2V_SPACES:
+            start_t = time.time()
+            try:
+                print("Trying HF I2V Space for real animation:", space_id)
+                client = _connect_gradio(space_id)
+                api = client.view_api(return_format="dict", print_info=False)
+                for endpoint, info in api.get("named_endpoints", {}).items():
+                    if time.time() - start_t > HF_PER_SPACE_TIMEOUT:
+                        errors.append(f"{space_id}: timeout")
+                        break
+                    args = _build_i2v_args(info, staged_img, motion_prompt)
+                    if args is None:
+                        continue
+                    print(f"Submitting I2V -> {space_id} [{endpoint}]")
+                    job = client.submit(*args, api_name=endpoint)
+                    result = job.result(timeout=HF_PER_SPACE_TIMEOUT)
+                    got = _extract_media_from_result(result, output_path)
+                    if got:
+                        print(f"Success on I2V Space: {space_id}")
+                        return got
+                errors.append(f"{space_id}: no valid video")
+            except Exception as exc:
+                errors.append(f"{space_id}: {str(exc)[:160]}")
+                print(f"I2V Space failed ({space_id}):", str(exc)[:200])
+                continue
     finally:
         staged_img.unlink(missing_ok=True)
 
-    raise RuntimeError("Real AI I2V generation failed: " + "; ".join(errors))
+    raise RuntimeError("HF I2V spaces unavailable: " + "; ".join(errors))
 
 
 def _build_talk_args(info, staged_visual_path, staged_voice_path):
@@ -836,6 +687,7 @@ def _build_talk_args(info, staged_visual_path, staged_voice_path):
 
 
 def generate_lip_sync_video(visual_source_path, voice_path, output_path):
+    """Tries across configured HF Talking/Lip-Sync spaces until one succeeds."""
     if not HF_TALK_SPACES:
         return None
 
@@ -862,7 +714,7 @@ def generate_lip_sync_video(visual_source_path, voice_path, output_path):
                         print(f"Success on Lip-Sync Space: {space_id}")
                         return got
             except Exception as exc:
-                print(f"Lip-Sync Space skipped ({space_id}):", str(exc)[:200])
+                print(f"Lip-Sync Space failed ({space_id}):", str(exc)[:200])
                 continue
     finally:
         staged_vis.unlink(missing_ok=True)
@@ -871,47 +723,102 @@ def generate_lip_sync_video(visual_source_path, voice_path, output_path):
 
 
 # ============================================================
-# VOICE (REFERENCE VIDEO DRAMATIC MANHWA VOICE)
+# VOICE
 # ============================================================
 
 async def edge_voice(text, output_path):
-    comm = edge_tts.Communicate(
-        text=text,
-        voice=VOICE,
-        rate=VOICE_RATE,
-        pitch=VOICE_PITCH,
-    )
-    await comm.save(str(Path(output_path).resolve()))
+    await edge_tts.Communicate(text=text, voice=VOICE, rate="+6%").save(str(Path(output_path).resolve()))
 
 
 def generate_voice(text, output_path):
     out = Path(output_path).resolve()
-    raw_mp3 = (WORK / f"raw_{out.name}").resolve()
     if not str(text).strip():
         raise RuntimeError("Narration is empty.")
-    for attempt in range(4):
+    for attempt in range(3):
         try:
-            asyncio.run(edge_voice(text, raw_mp3))
-            if raw_mp3.exists() and raw_mp3.stat().st_size > 1000:
-                run_cmd([
-                    "ffmpeg", "-y", "-i", str(raw_mp3),
-                    "-af", "highpass=f=85,acompressor=threshold=-18dB:ratio=3:attack=15:release=150,volume=1.15",
-                    "-ar", "44100", "-b:a", "192k", str(out),
-                ], timeout=60)
-                raw_mp3.unlink(missing_ok=True)
-                if validate_media(out, min_bytes=1000):
-                    return str(out)
+            asyncio.run(edge_voice(text, out))
+            if out.exists() and out.stat().st_size > 1000:
+                return str(out)
         except Exception as exc:
-            print(f"Voice attempt {attempt + 1} failed:", str(exc)[:150])
+            print("Voice failed:", str(exc)[:150])
         time.sleep(3)
-    raise RuntimeError("Voice generation failed after retries.")
+    raise RuntimeError("Edge TTS did not create a valid audio file.")
 
 
 # ============================================================
-# VIDEO PROCESSING
+# VIDEO PROCESSING & ACTION MOTION
 # ============================================================
 
 VF_FILL = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS},setsar=1"
+
+
+def dynamic_pose_clip(image_path, output_path, duration, index=0):
+    out = Path(output_path).resolve()
+    frames = max(30, int(duration * FPS) + 1)
+    span = max(1, frames - 1)
+    if index % 2 == 0:
+        x_expr = f"(iw-iw/zoom)*on/{span}"
+        y_expr = "ih/2-(ih/zoom/2)"
+    else:
+        x_expr = f"(iw-iw/zoom)*(1-on/{span})"
+        y_expr = f"max(0,min(ih-ih/zoom,(ih-ih/zoom)*(0.35+0.3*on/{span})))"
+
+    vf = (
+        f"scale=1296:2304:flags=lanczos,"
+        f"zoompan=z='min(zoom+0.0018,1.25)':x='{x_expr}':y='{y_expr}':"
+        f"d={frames}:s={W}x{H}:fps={FPS},format=yuv420p"
+    )
+    run_cmd([
+        "ffmpeg", "-y", "-i", str(Path(image_path).resolve()), "-vf", vf,
+        "-t", f"{duration:.2f}", "-an",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+        "-pix_fmt", "yuv420p", str(out),
+    ], timeout=180)
+    if not validate_media(out):
+        raise RuntimeError(f"Dynamic clip failed verification: {out}")
+    return str(out)
+
+
+def multi_pose_animation(base_image_path, scene, index, seed, output_path, duration, bible=""):
+    """Generates multi-action manhwa pose frames (walking/running/reacting/aura surge) and animates them."""
+    out = Path(output_path).resolve()
+    pose_prompts = [
+        f"{scene['image_prompt']}, character walking or running forward in dynamic action pose, flowing clothes and hair",
+        f"{scene['image_prompt']}, dramatic close-up emotional expression and speaking reaction, glowing AURA badge",
+        f"{scene['image_prompt']}, intense aura energy wave and dramatic camera angle, manhwa action lines",
+    ]
+    pose_imgs = [str(Path(base_image_path).resolve())]
+    for idx, pprompt in enumerate(pose_prompts, start=2):
+        p_path = (WORK / f"scene_{index + 1}_pose{idx}.jpg").resolve()
+        try:
+            pose_imgs.append(generate_image(pprompt, p_path, seed + idx * 31, bible=bible))
+        except Exception:
+            continue
+
+    seg_dur = max(1.5, duration / max(1, len(pose_imgs)))
+    seg_files = []
+    mp_raw = (WORK / f"scene_{index + 1}_mp_raw.mp4").resolve()
+    try:
+        for s_idx, img_p in enumerate(pose_imgs):
+            seg_out = (WORK / f"scene_{index + 1}_seg{s_idx}.mp4").resolve()
+            dynamic_pose_clip(img_p, seg_out, seg_dur, index=index + s_idx)
+            seg_files.append(seg_out)
+
+        concatenate_videos(seg_files, mp_raw)
+        run_cmd([
+            "ffmpeg", "-y", "-stream_loop", "-1",
+            "-i", str(mp_raw),
+            "-t", f"{duration:.2f}", "-vf", VF_FILL, "-an",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+            "-pix_fmt", "yuv420p", str(out),
+        ], timeout=180)
+        if not validate_media(out):
+            raise RuntimeError(f"Multi-pose animated clip failed verification: {out}")
+        return str(out)
+    finally:
+        for sf in seg_files:
+            Path(sf).unlink(missing_ok=True)
+        mp_raw.unlink(missing_ok=True)
 
 
 def normalize_video(input_path, output_path, duration):
@@ -1119,7 +1026,7 @@ def add_background_music(video_path, output_path):
     run_cmd([
         "ffmpeg", "-y", "-i", str(vp), "-stream_loop", "-1", "-i", str(Path(MUSIC_FILE).resolve()),
         "-filter_complex",
-        "[1:a]volume=0.12[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
+        "[1:a]volume=0.10[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
         "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-shortest",
         "-movflags", "+faststart", str(out),
     ], timeout=240)
@@ -1235,3 +1142,164 @@ def upload_youtube(video_path, thumbnail_path, data, state):
     merged_tags = [str(t)[:100] for t in (tags + default_tags) if str(t).strip()][:15]
     body = {
         "snippet": {
+            "title": title,
+            "description": description[:4900],
+            "tags": merged_tags,
+            "categoryId": "24",
+        },
+        "status": {
+            "privacyStatus": PRIVACY,
+            "selfDeclaredMadeForKids": MADE_FOR_KIDS,
+            "containsSyntheticMedia": True,
+        },
+    }
+    media = MediaFileUpload(str(Path(video_path).resolve()), mimetype="video/mp4", resumable=True)
+    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    response = None
+    while response is None:
+        status, response = request.next_chunk()
+        if status:
+            print("YouTube upload:", int(status.progress() * 100), "%")
+    video_id = response["id"]
+    print("Uploaded:", f"https://youtu.be/{video_id}")
+    try:
+        youtube.thumbnails().set(
+            videoId=video_id,
+            media_body=MediaFileUpload(str(Path(thumbnail_path).resolve()), mimetype="image/jpeg"),
+        ).execute()
+    except Exception as exc:
+        print("Thumbnail skipped:", exc)
+    return video_id
+
+
+# ============================================================
+# BUILD SCENE & FINAL VIDEO
+# ============================================================
+
+def build_scene(scene, index, part_no, bible=""):
+    seed = (part_no * 101 + index * 7 + int(time.time()) % 1000)
+    image_path = make_scene_image(scene["image_prompt"], index, seed, bible=bible)
+    if not validate_image(image_path):
+        raise RuntimeError(f"Scene {index + 1} image failed verification.")
+
+    voice_path = (WORK / f"scene_{index + 1}.mp3").resolve()
+    generate_voice(scene["narration"], voice_path)
+    if not validate_media(voice_path, min_bytes=1000):
+        raise RuntimeError(f"Scene {index + 1} voice failed verification.")
+
+    raw_dur = get_duration(voice_path) + 0.5
+    dur = max(6.0, min(15.0, raw_dur))
+
+    video_path = (WORK / f"scene_{index + 1}_video.mp4").resolve()
+    rich_motion = enrich_motion_prompt(scene["motion_prompt"], scene)
+
+    hf_ok = False
+    try:
+        raw = (WORK / f"scene_{index + 1}_raw.mp4").resolve()
+        generate_ai_video(image_path, rich_motion, raw)
+        normalize_video(raw, video_path, dur)
+        print(f"Scene {index + 1}: HF AI video animation OK")
+        hf_ok = True
+    except Exception as exc:
+        if STRICT_HF_ONLY:
+            raise
+        print(f"Scene {index + 1}: HF space unavailable ({str(exc)[:160]}), using multi-pose action animation")
+
+    if not hf_ok:
+        multi_pose_animation(image_path, scene, index, seed, video_path, dur, bible=bible)
+
+    if scene.get("is_speaking", True):
+        talk_raw = (WORK / f"scene_{index + 1}_talk_raw.mp4").resolve()
+        talked = generate_lip_sync_video(video_path, voice_path, talk_raw)
+        if talked:
+            try:
+                normalize_video(talked, video_path, dur)
+                print(f"Scene {index + 1}: Lip-sync talking OK")
+            except Exception as exc:
+                print(f"Scene {index + 1}: Lip-sync normalize skipped:", str(exc)[:160])
+
+    audio_path = (WORK / f"scene_{index + 1}_audio.mp4").resolve()
+    add_audio_to_clip(video_path, voice_path, audio_path, dur)
+    final_path = (WORK / f"scene_{index + 1}_final.mp4").resolve()
+    add_caption(audio_path, scene["narration"], final_path, index)
+    if not validate_media(final_path):
+        raise RuntimeError(f"Scene {index + 1} final clip failed verification.")
+    return str(final_path), str(image_path)
+
+
+def create_final_video(data, bible=""):
+    clips, first_image = [], None
+    for index, scene in enumerate(data["scenes"]):
+        print(f"Scene {index + 1}/{len(data['scenes'])}")
+        clip, image = build_scene(scene, index, int(data["part_no"]), bible=bible)
+        clips.append(clip)
+        if first_image is None:
+            first_image = image
+    combined = (WORK / "combined.mp4").resolve()
+    concatenate_videos(clips, combined)
+
+    with_cta = (WORK / "combined_with_cta.mp4").resolve()
+    add_ending_cta(combined, int(data["part_no"]), bool(data.get("is_final", False)), with_cta)
+
+    with_music = (WORK / "final_with_music.mp4").resolve()
+    add_background_music(with_cta, with_music)
+
+    final_path = (WORK / f"story_part_{data['part_no']}.mp4").resolve()
+    shutil.copyfile(with_music, final_path)
+    if not validate_media(final_path):
+        raise RuntimeError("Final video failed validation.")
+    duration = get_duration(final_path)
+    print(f"Final video duration: {duration:.1f} seconds")
+    if duration > 60:
+        raise RuntimeError("Video exceeds the 60-second Shorts limit.")
+    return str(final_path), first_image
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+    require_configuration()
+    print("=" * 55)
+    print("DAILY AI STORY SHORTS")
+    print("=" * 55)
+    state, data = get_or_create_part()
+    print("Story:", state["story_title"])
+    print("Part:", data["part_no"])
+    print("Final part:", data["is_final"])
+    video_path, first_image = create_final_video(data, bible=state.get("story_bible", ""))
+    thumbnail_path = make_thumbnail(
+        first_image,
+        data.get("hook_text") or state["story_title"],
+        part_no=int(data["part_no"]),
+    )
+    video_id = upload_youtube(video_path, thumbnail_path, data, state)
+
+    state.setdefault("uploaded_parts", []).append({
+        "part_no": data["part_no"],
+        "video_id": video_id,
+        "url": f"https://youtu.be/{video_id}",
+    })
+    state["last_recap"] = data.get("recap", "")
+    state["next_part"] = int(data["part_no"]) + 1
+    state["completed"] = bool(data["is_final"])
+    state["pending_part"] = None
+    save_story_state(state)
+    print("UPLOAD SUCCESS:", f"https://youtu.be/{video_id}")
+
+
+if __name__ == "__main__":
+    last_error = None
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            main()
+            break
+        except Exception as exc:
+            last_error = exc
+            print(f"Run attempt {attempt}/{MAX_RETRIES} failed: {exc}")
+            if attempt < MAX_RETRIES:
+                print("Retrying in", RETRY_WAIT_SECONDS, "seconds.")
+                time.sleep(RETRY_WAIT_SECONDS)
+    else:
+        raise SystemExit("All attempts failed: " + str(last_error))
